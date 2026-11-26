@@ -6,6 +6,10 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- 2026-11-26: vector tiles are encoded by `jung-mvt`, a git dependency on jung
+  `master`. `fenestra-core::mvt` keeps only the GeoJSON conversions, as the
+  free functions `mvt_geometry`, `mvt_feature` and `mvt_value`. `encode_tile`,
+  the `Mvt*` types, `DEFAULT_EXTENT` and `MVT_MEDIA_TYPE` come from `jung_mvt`.
 - 2026-11-04: JWT checks come from the shared `platform-auth` crate. `FENESTRA_JWT_SECRET` is read once at startup instead of on every request. Requests now get 401 for a token with an empty `sub`, a `token_use`, `agora_use` or `geolang_use` claim with any value including JSON null, a non-string `aud`, or a `name` that is a number, boolean, array or object, and for every token when the secret is set but empty or only whitespace.
 - 2026-11-04: `ci.yml` and `release.yml` call the reusable workflows in `GeoLang/.github`.
 - 2026-09-02: `terrano-core` pinned at git tag `v0.2.0`, up from `v0.1.0`. The WCS coverage path still reads single-band float64 through `read_geotiff`.
@@ -22,6 +26,16 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- 2026-11-26: vector tile polygons follow the MVT winding rule, exterior rings
+  with positive area and holes with negative area in tile coordinates. Rings
+  were written in the source winding, so RFC 7946 GeoJSON came out reversed and
+  spec-strict readers, `jung-mvt`'s decoder among them, read each hole as a
+  separate polygon. MultiPolygon parts also stay separate polygons now instead
+  of being flattened into one ring list. Properties are written in key order,
+  so the same features always give the same tile bytes.
+- 2026-11-26: integer feature properties in vector tiles are written as
+  `sint_value`. They were zigzag-encoded into `int_value`, so MVT readers
+  showed 4 as 8 and -1 as 1.
 - 2026-11-05: a `FENESTRA_JWT_SECRET` that is set but not valid UTF-8 stops the
   server at startup with an error naming the variable. It used to count as
   unset, which turned auth off.

@@ -14,7 +14,7 @@ OGC services gateway for the GeoLang GIS stack, the GeoLang counterpart to GeoSe
 - **WMTS 1.0.0.** GetCapabilities and GetTile, KVP and RESTful, on WebMercatorQuad levels 0 to 18. Tiles go through the WMS render path unstyled.
 - **WCS 2.0.1 core, KVP.** GetCapabilities, DescribeCoverage, and GetCoverage with bbox subsetting in the native CRS, returned as GeoTIFF. Each GeoTIFF file in `COVERAGE_DIR` is one coverage, and its id is the file stem. Single-band float64 only, with no reprojection or scaling. A file without a CRS geokey is declared EPSG:4326.
 - **OGC API Features.** Landing page, conformance, collections, items with bbox filtering and pagination, single features at `items/{featureId}`, and the OpenAPI 3.0 document at `/ogc/api`. An items page links `self`, `collection` and whichever of `next` and `prev` exist, each carrying the request's `limit` and `bbox`. The single-item route pages through Ptolemy's GeoJSON export 10,000 rows at a time, so a missing id costs one request per 10,000 features. Read only, with no CQL2 or `datetime` filtering.
-- **Vector tiles.** `/ogc/collections/{id}/tiles/WebMercatorQuad/{tileMatrix}/{tileRow}/{tileCol}` returns MVT with one layer named after the collection, features in web mercator at a 4096 extent. Tiles are unclipped and unsimplified: a feature that touches the tile is encoded whole. Properties that are not a string, number or boolean are dropped, and so is any feature id that is not a number.
+- **Vector tiles.** `/ogc/collections/{id}/tiles/WebMercatorQuad/{tileMatrix}/{tileRow}/{tileCol}` returns MVT with one layer named after the collection, features in web mercator at a 4096 extent. Tiles are unclipped and unsimplified: a feature that touches the tile is encoded whole. Polygon rings are rewound to the winding the MVT spec requires, whatever winding the source data has. Properties that are not a string, number or boolean are dropped, and so is any feature id that is not a number.
 - **Capabilities documents.** WMS, WFS, WMTS and WCS each declare their namespace and `xsi:schemaLocation` and build every OnlineResource from `FENESTRA_PUBLIC_URL`. Each layer carries the extent of its own features, or the world extent when it has none. WFS lists its operations and the conformance classes the server implements in `ows:OperationsMetadata`. GDAL's WFS, WMS and WMTS drivers read them: `ogrinfo -ro -so "WFS:http://localhost:8080/wfs"`, `gdalinfo "WMS:http://localhost:8080/wms?"` and `gdalinfo "WMTS:http://localhost:8080/wmts?request=GetCapabilities"`.
 - **Rendering.** CPU rendering with tiny-skia. A GPU backend (Vello/wgpu) sits behind the `vello` feature of `fenestra-core`, is off in the `fenestra` binary and is experimental.
 - **SLD/SE styling.** Parses NamedLayer, Rules, filters (property comparisons, ranges, `ElseFilter`), scale denominators, and the Point, Line, Polygon and Text symbolizers with Fill, Stroke, Graphic and Mark. A rule draws every symbolizer in document order. Labels use the bundled Caladea font, and `font-family` is parsed and unused.
@@ -76,7 +76,7 @@ curl "http://localhost:8080/wcs?SERVICE=WCS&REQUEST=GetCoverage&COVERAGEID=dem&S
 
 ## Crates
 
-- `fenestra-core`: OGC protocol implementations (WMS, WFS, WMTS, WCS, OGC API, MVT, SLD) and the renderer
+- `fenestra-core`: OGC protocol implementations (WMS, WFS, WMTS, WCS, OGC API, SLD), the renderer, and the GeoJSON to MVT feature conversion. Vector tiles are encoded by `jung-mvt` from [jung](https://github.com/GeoLang/jung)
 - `fenestra-cli`: the `fenestra` binary and HTTP server
 
 ## License

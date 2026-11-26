@@ -3,7 +3,7 @@
 //! The path keys are the axum route patterns, so a route added without an
 //! entry here shows up as a gap in `openapi_describes_every_registered_route`.
 
-use fenestra_core::mvt::MVT_MEDIA_TYPE;
+use jung_mvt::MVT_MEDIA_TYPE;
 use serde_json::{Value, json};
 
 /// Media type OGC API Features asks a `service-desc` document to be served as.

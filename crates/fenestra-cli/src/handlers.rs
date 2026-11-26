@@ -9,7 +9,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use fenestra_core::crs::{EPSG_3857, EPSG_4326};
-use fenestra_core::mvt::{DEFAULT_EXTENT, MVT_MEDIA_TYPE, MvtFeature, MvtLayer, encode_tile};
+use fenestra_core::mvt::mvt_feature;
 use fenestra_core::renderer::render_map;
 use fenestra_core::xml::{OWS_1_1_NAMESPACE, OWS_2_0_NAMESPACE};
 use fenestra_core::{
@@ -18,6 +18,7 @@ use fenestra_core::{
     WmtsGetTileRequest, describe_feature_type_xml, features_bbox, paginate_features, parse_sld,
     sld_to_symbology, wfs_hits_xml, wmts_capabilities_xml,
 };
+use jung_mvt::{DEFAULT_EXTENT, MVT_MEDIA_TYPE, MvtLayer, encode_tile};
 use serde::Serialize;
 use std::collections::HashMap;
 
@@ -962,7 +963,7 @@ pub async fn collection_tile(
             .filter_features(&features)
             .iter()
             .map(|feature| project_feature(feature, Crs::WebMercator))
-            .filter_map(|feature| MvtFeature::from_geojson(&feature))
+            .filter_map(|feature| mvt_feature(&feature))
             .collect(),
     };
     (

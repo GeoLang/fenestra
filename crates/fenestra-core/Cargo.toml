@@ -15,6 +15,7 @@ vello = ["dep:jung-core", "dep:jung-style", "dep:jung-vello", "dep:vello", "dep:
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+jung-mvt.workspace = true
 tiny-skia = "0.11"
 png = "0.17"
 

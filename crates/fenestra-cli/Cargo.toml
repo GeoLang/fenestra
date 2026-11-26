@@ -19,6 +19,7 @@ path = "src/main.rs"
 fenestra-core.workspace = true
 terrano-core.workspace = true
 platform-auth.workspace = true
+jung-mvt.workspace = true
 clap = { version = "4", features = ["derive"] }
 axum = "0.8"
 async-trait = "0.1"

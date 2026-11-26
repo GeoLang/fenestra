@@ -598,6 +598,7 @@ dependencies = [
  "chrono",
  "clap",
  "fenestra-core",
+ "jung-mvt",
  "metrics",
  "metrics-exporter-prometheus",
  "platform-auth",
@@ -623,6 +624,7 @@ version = "0.1.0"
 dependencies = [
  "fontdue",
  "jung-core",
+ "jung-mvt",
  "jung-style",
  "jung-vello",
  "png 0.17.16",
@@ -1295,6 +1297,14 @@ dependencies = [
  "jung-style",
  "thiserror 2.0.20",
  "ttf-parser",
+]
+
+[[package]]
+name = "jung-mvt"
+version = "0.2.0"
+source = "git+https://github.com/GeoLang/jung.git?branch=master#6b996a4f6921dcb99b5c56437ec03c7561b964e1"
+dependencies = [
+ "thiserror 2.0.20",
 ]
 
 [[package]]
