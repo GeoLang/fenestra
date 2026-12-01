@@ -29,6 +29,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- 2026-12-01: a WMS image whose width is not a multiple of 64 renders on the
+  GPU, where wgpu refused the readback copy because each row was not padded to
+  256 bytes.
 - 2026-11-26: vector tile polygons follow the MVT winding rule, exterior rings
   with positive area and holes with negative area in tile coordinates. Rings
   were written in the source winding, so RFC 7946 GeoJSON came out reversed and

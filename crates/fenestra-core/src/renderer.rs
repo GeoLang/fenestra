@@ -713,8 +713,11 @@ mod gpu {
             .render_to_texture(&device, &queue, &scene, &view, &params)
             .map_err(|e| format!("render error: {e}"))?;
 
-        // Read pixels back from GPU
-        let buffer_size = (request.width * request.height * 4) as u64;
+        let bytes_per_pixel_row = 4 * request.width;
+        // wgpu starts every row of a texture to buffer copy on a 256 byte boundary
+        let bytes_per_buffer_row = bytes_per_pixel_row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let buffer_size = (bytes_per_buffer_row * request.height) as u64;
         let output_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("wms_output"),
             size: buffer_size,
@@ -734,7 +737,7 @@ mod gpu {
                 buffer: &output_buffer,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(4 * request.width),
+                    bytes_per_row: Some(bytes_per_buffer_row),
                     rows_per_image: Some(request.height),
                 },
             },
@@ -760,7 +763,11 @@ mod gpu {
         rx.recv()??;
 
         let data = buffer_slice.get_mapped_range();
-        let pixels = data.to_vec();
+        let pixels: Vec<u8> = data
+            .chunks_exact(bytes_per_buffer_row as usize)
+            .flat_map(|row| &row[..bytes_per_pixel_row as usize])
+            .copied()
+            .collect();
         drop(data);
         output_buffer.unmap();
 
