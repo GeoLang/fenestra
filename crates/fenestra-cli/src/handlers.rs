@@ -350,6 +350,20 @@ async fn describe_feature_type(state: &AppState, kvp: &Kvp) -> Response {
         .into_response()
 }
 
+fn wfs_timestamp(time: jiff::Timestamp) -> String {
+    // jiff trims every trailing zero from the fraction, so the digits are set in groups of three
+    let fraction_digits = match time.subsec_nanosecond() {
+        0 => 0,
+        nanosecond if nanosecond % 1_000_000 == 0 => 3,
+        nanosecond if nanosecond % 1_000 == 0 => 6,
+        _ => 9,
+    };
+    format!(
+        "{:.fraction_digits$}",
+        time.display_with_offset(jiff::tz::Offset::UTC)
+    )
+}
+
 async fn get_feature(state: &AppState, kvp: &Kvp) -> Response {
     if let Some(format) = kvp.first(&["outputformat", "output_format"])
         && !GEOJSON_OUTPUT_FORMAT_ALIASES
@@ -405,7 +419,7 @@ async fn get_feature(state: &AppState, kvp: &Kvp) -> Response {
     }
 
     if hits_only {
-        let timestamp = chrono::Utc::now().to_rfc3339();
+        let timestamp = wfs_timestamp(jiff::Timestamp::now());
         return xml_response(wfs_hits_xml(collected.len(), &timestamp));
     }
     Json(paginate_features(
@@ -988,5 +1002,19 @@ pub async fn sld_symbology(Query(raw): Query<HashMap<String, String>>, body: Str
     match sld_to_symbology(&sld, kvp.get("layer"), kvp.get("style")) {
         Ok(conversion) => Json(conversion).into_response(),
         Err(e) => bad_request(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wfs_timestamp_pads_the_fraction_to_whole_groups_of_three_digits() {
+        let at = |nanosecond| wfs_timestamp(jiff::Timestamp::constant(1_764_590_400, nanosecond));
+        assert_eq!(at(0), "2025-12-01T12:00:00+00:00");
+        assert_eq!(at(120_000_000), "2025-12-01T12:00:00.120+00:00");
+        assert_eq!(at(123_400_000), "2025-12-01T12:00:00.123400+00:00");
+        assert_eq!(at(5), "2025-12-01T12:00:00.000000005+00:00");
     }
 }

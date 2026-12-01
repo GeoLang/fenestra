@@ -6,6 +6,9 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- 2026-12-01: the WFS `resultType=hits` `timeStamp` is made with `jiff` in
+  place of `chrono`, which RUSTSEC-2026-0543 flags. The text is unchanged,
+  `+00:00` with 0, 3, 6 or 9 fraction digits.
 - 2026-11-26: vector tiles are encoded by `jung-mvt`, a git dependency on jung
   `master`. `fenestra-core::mvt` keeps only the GeoJSON conversions, as the
   free functions `mvt_geometry`, `mvt_feature` and `mvt_value`. `encode_tile`,
