@@ -6,6 +6,11 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- 2026-12-01: CPU labels are drawn with `jung-core`'s `FontFace` in place of
+  `fontdue`, whose font reader `ttf-parser` RUSTSEC-2026-0192 marks
+  unmaintained. Label glyph pixels differ slightly from before.
+  `jung-core`, `jung-style` and `jung-vello` follow jung `master` instead of
+  tag `v0.1.0`, and `jung-core` is no longer behind the `vello` feature.
 - 2026-12-01: the WFS `resultType=hits` `timeStamp` is made with `jiff` in
   place of `chrono`, which RUSTSEC-2026-0543 flags. The text is unchanged,
   `+00:00` with 0, 3, 6 or 9 fraction digits.
@@ -29,6 +34,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- 2026-12-01: the GPU backend draws TextSymbolizer labels in the bundled
+  Caladea. It drew no text before.
 - 2026-12-01: a WMS image whose width is not a multiple of 64 renders on the
   GPU, where wgpu refused the readback copy because each row was not padded to
   256 bytes.

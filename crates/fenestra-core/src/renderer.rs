@@ -15,10 +15,10 @@ use std::sync::OnceLock;
 /// Bundled Caladea (Apache-2.0) so GetMap labels do not need a system font.
 const LABEL_FONT: &[u8] = include_bytes!("../fonts/Caladea-Regular.ttf");
 
-fn label_font() -> &'static fontdue::Font {
-    static FONT: OnceLock<fontdue::Font> = OnceLock::new();
+fn label_font() -> &'static jung_core::text::FontFace {
+    static FONT: OnceLock<jung_core::text::FontFace> = OnceLock::new();
     FONT.get_or_init(|| {
-        fontdue::Font::from_bytes(LABEL_FONT, fontdue::FontSettings::default())
+        jung_core::text::FontFace::from_bytes(LABEL_FONT.to_vec())
             .expect("bundled Caladea is a valid font")
     })
 }
@@ -374,29 +374,34 @@ mod cpu {
         color: tiny_skia::Color,
     ) {
         let font = super::label_font();
-        let width: f32 = text
+        let advances: Vec<f32> = text
             .chars()
-            .map(|ch| font.metrics(ch, size).advance_width)
-            .sum();
+            .map(|ch| {
+                font.measure_text(ch.encode_utf8(&mut [0; 4]), f64::from(size))
+                    .width as f32
+            })
+            .collect();
+        let width: f32 = advances.iter().sum();
         let mut pen_x = px - width / 2.0;
         let baseline = py + size * 0.35;
-        for ch in text.chars() {
-            let (metrics, bitmap) = font.rasterize(ch, size);
-            let origin_x = (pen_x + metrics.xmin as f32).round() as i32;
-            let origin_y = (baseline - metrics.height as f32 - metrics.ymin as f32).round() as i32;
-            for row in 0..metrics.height {
-                for col in 0..metrics.width {
-                    let coverage = bitmap[row * metrics.width + col];
-                    blend_coverage(
-                        pixmap,
-                        origin_x + col as i32,
-                        origin_y + row as i32,
-                        color,
-                        coverage,
-                    );
+        for (ch, advance) in text.chars().zip(advances) {
+            if let Some(glyph) = font.rasterize_glyph(ch, f64::from(size)) {
+                let origin_x = (pen_x + glyph.bearing_x as f32).round() as i32;
+                let origin_y = (baseline - glyph.bearing_y as f32).round() as i32;
+                for row in 0..glyph.height {
+                    for col in 0..glyph.width {
+                        let coverage = glyph.coverage[(row * glyph.width + col) as usize];
+                        blend_coverage(
+                            pixmap,
+                            origin_x + col as i32,
+                            origin_y + row as i32,
+                            color,
+                            coverage,
+                        );
+                    }
                 }
             }
-            pen_x += metrics.advance_width;
+            pen_x += advance;
         }
     }
 
@@ -657,7 +662,9 @@ mod gpu {
         };
         let scale_denom = scale_denominator(&bbox_arr, request.width);
 
-        let builder = SceneBuilder::new(request.width, request.height, bbox);
+        let builder = SceneBuilder::new(request.width, request.height, bbox)
+            .with_font(LABEL_FONT.to_vec())
+            .expect("bundled Caladea is a valid font");
         let mut scene = vello::Scene::new();
         for layer in layers {
             paint_gpu_layer(&builder, &mut scene, layer, scale_denom);
@@ -985,26 +992,14 @@ mod gpu {
         stroke_width: Option<f32>,
         point_radius: Option<f32>,
     ) -> jung_style::Layer {
-        use jung_style::{LineCap, LineJoin, StyleValue};
+        use jung_style::StyleValue;
 
         jung_style::Layer {
-            id: String::new(),
-            source: None,
             fill_color: fill.map(StyleValue::Literal),
             stroke_color: stroke.map(StyleValue::Literal),
             stroke_width: stroke_width.map(StyleValue::Literal),
-            line_cap: LineCap::default(),
-            line_join: LineJoin::default(),
-            line_dasharray: None,
-            line_offset: None,
-            line_opacity: None,
             point_radius: point_radius.map(StyleValue::Literal),
-            icon_image: None,
-            icon_size: None,
-            font_family: None,
-            font_size: None,
-            text_field: None,
-            text_color: None,
+            ..Default::default()
         }
     }
 
