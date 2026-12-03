@@ -167,14 +167,12 @@ footer{border-top:1px solid var(--border);padding:32px 0;text-align:center;color
 <section>
 <div class="container">
 <h2>Quick Start</h2>
-<pre><code># Start the OGC gateway
-cargo run --release -p fenestra-cli -- serve --port 8080
+<p>Start a local <a href="https://github.com/GeoLang/ptolemy#quick-start">Ptolemy</a> and load a public dataset. In the Fenestra checkout, set the upstream URL and run the gateway:</p>
+<pre><code>PTOLEMY_URL=http://127.0.0.1:3000 cargo run --release -p fenestra-cli -- serve --host 127.0.0.1 --port 8080</code></pre>
 
-# WMS capabilities
-curl "http://localhost:8080/wms?REQUEST=GetCapabilities"
-
-# WFS features (GeoJSON)
-curl "http://localhost:8080/wfs?REQUEST=GetFeature&amp;TYPENAMES=roads&amp;COUNT=10"</code></pre>
+<p>In another terminal, list the available collections and fetch the features from the Ptolemy quick start's <code>demo-roads</code> dataset.</p>
+<pre><code>curl -fsS http://127.0.0.1:8080/ogc/collections
+curl -fsS 'http://127.0.0.1:8080/wfs?SERVICE=WFS&amp;REQUEST=GetFeature&amp;TYPENAMES=demo-roads&amp;COUNT=10'</code></pre>
 </div>
 </section>
 

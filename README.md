@@ -26,16 +26,23 @@ A layer or collection name is a Ptolemy dataset name. Features come from the dat
 
 ## Usage
 
+Start a local [Ptolemy](https://github.com/GeoLang/ptolemy#quick-start)
+with a public dataset. Point Fenestra at it from the Fenestra checkout:
+
 ```sh
-cargo run --release -p fenestra-cli -- serve --port 8080
-# or, with the binary installed
-fenestra serve --host 0.0.0.0 --port 8080
-
-# prints the built-in defaults as JSON, the server reads no config file
-fenestra config
-
-curl "http://localhost:8080/wcs?SERVICE=WCS&REQUEST=GetCoverage&COVERAGEID=dem&SUBSET=x(10.5,11.5)&SUBSET=y(49,50)" -o subset.tif
+PTOLEMY_URL=http://127.0.0.1:3000 cargo run --release -p fenestra-cli -- serve --host 127.0.0.1 --port 8080
 ```
+
+In another terminal, list the datasets Fenestra can serve. If you used the
+Ptolemy quick start, query its `demo-roads` dataset:
+
+```sh
+curl -fsS http://127.0.0.1:8080/ogc/collections
+curl -fsS 'http://127.0.0.1:8080/wfs?SERVICE=WFS&REQUEST=GetFeature&TYPENAMES=demo-roads&COUNT=10'
+```
+
+With the binary installed, use `fenestra serve` in place of `cargo run`.
+`fenestra config` prints the built-in defaults as JSON.
 
 ### Endpoints
 
