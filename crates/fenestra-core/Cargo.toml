@@ -27,4 +27,4 @@ vello = { version = "0.9", optional = true }
 pollster = { version = "0.4", optional = true }
 
 [dev-dependencies]
-roxmltree = "0.20"
+roxmltree = "0.21"
