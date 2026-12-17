@@ -2,12 +2,11 @@
 //!
 //! Ptolemy serves features in EPSG:4326. WMS/WMTS requests may use 4326 or
 //! 3857, so features get reprojected to match the request bbox before the
-//! core renderer maps world coordinates to pixels. bbox axis order is treated
-//! as minx,miny,maxx,maxy (lon/lat) for both CRS.
+//! core renderer maps world coordinates to pixels.
 
 use fenestra_core::crs::{lonlat_to_web_mercator, web_mercator_to_lonlat};
 use fenestra_core::renderer::RenderLayer;
-use fenestra_core::{Feature, Geometry, Style, StyledLayerDescriptor};
+use fenestra_core::{Error, Feature, Geometry, Style, StyledLayerDescriptor};
 
 /// Supported coordinate reference systems.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -16,12 +15,57 @@ pub enum Crs {
     WebMercator,
 }
 
-pub fn parse_crs(s: &str) -> Crs {
-    let s = s.to_ascii_uppercase();
-    if s.contains("3857") || s.contains("900913") || s.contains("102100") {
-        Crs::WebMercator
+pub struct RequestCrs {
+    pub crs: Crs,
+    pub latitude_first: bool,
+}
+
+impl RequestCrs {
+    pub fn x_first(&self, [first, second, third, fourth]: [f64; 4]) -> [f64; 4] {
+        if self.latitude_first {
+            [second, first, fourth, third]
+        } else {
+            [first, second, third, fourth]
+        }
+    }
+}
+
+// ogc reads these forms in the axis order of the epsg database
+const EPSG_AXIS_ORDER_PREFIXES: [&str; 4] = [
+    "urn:ogc:def:crs:epsg:",
+    "urn:x-ogc:def:crs:epsg:",
+    "http://www.opengis.net/def/crs/epsg/",
+    "https://www.opengis.net/def/crs/epsg/",
+];
+
+pub fn parse_crs(name: &str) -> Result<RequestCrs, Error> {
+    let lowercase = name.to_ascii_lowercase();
+    if lowercase == "crs:84" || lowercase.ends_with("crs84") {
+        return Ok(RequestCrs {
+            crs: Crs::Geographic,
+            latitude_first: false,
+        });
+    }
+    let epsg_axis_order = EPSG_AXIS_ORDER_PREFIXES
+        .iter()
+        .any(|prefix| lowercase.starts_with(prefix));
+    let code = if epsg_axis_order {
+        lowercase.rsplit([':', '/']).next()
     } else {
-        Crs::Geographic
+        lowercase
+            .strip_prefix("epsg:")
+            .or_else(|| lowercase.strip_prefix("esri:"))
+    };
+    match code {
+        Some("4326") => Ok(RequestCrs {
+            crs: Crs::Geographic,
+            latitude_first: epsg_axis_order,
+        }),
+        Some("3857" | "900913" | "102100") => Ok(RequestCrs {
+            crs: Crs::WebMercator,
+            latitude_first: false,
+        }),
+        _ => Err(Error::UnsupportedCrs(name.to_string())),
     }
 }
 

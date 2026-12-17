@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
-use fenestra_cli::source::{Collection, FeatureSource, SourceError};
+use fenestra_cli::source::{Collection, FeatureQuery, FeatureSource, SourceError};
 use fenestra_cli::{AppState, build_router};
 use fenestra_core::{Feature, Geometry};
 use std::collections::HashMap;
@@ -62,14 +62,26 @@ impl FeatureSource for MemSource {
     async fn features(
         &self,
         layer: &str,
-        limit: Option<usize>,
+        query: &FeatureQuery,
     ) -> Result<Vec<Feature>, SourceError> {
         let mut features = self
             .features
             .get(layer)
             .cloned()
             .ok_or_else(|| SourceError::NotFound(layer.to_string()))?;
-        if let Some(limit) = limit {
+        if let Some(bbox) = &query.bbox {
+            features.retain(|feature| {
+                let Some(Geometry::Point {
+                    coordinates: [longitude, latitude],
+                }) = feature.geometry
+                else {
+                    panic!("MemSource has only points");
+                };
+                (bbox.min_x..=bbox.max_x).contains(&longitude)
+                    && (bbox.min_y..=bbox.max_y).contains(&latitude)
+            });
+        }
+        if let Some(limit) = query.limit {
             features.truncate(limit);
         }
         Ok(features)
@@ -133,9 +145,69 @@ async fn wms_getmap_empty_bbox_is_blank() {
     assert!(pixels.iter().all(|&b| b == pixels[0]));
 }
 
+fn is_drawn(png: &[u8], width: usize, column: usize, row: usize) -> bool {
+    let pixels = decode_png(png);
+    let pixel = (row * width + column) * 4;
+    pixels[pixel..pixel + 4] != [255, 255, 255, 255]
+}
+
 #[tokio::test]
-async fn wms_getmap_refuses_an_image_past_the_size_cap() {
-    for size in ["width=4097&height=64", "width=64&height=30000"] {
+async fn wms_getmap_reads_the_bbox_in_the_axis_order_of_the_version_and_crs() {
+    let latitude_first = "bbox=43.72,7.40,43.75,7.44";
+    let longitude_first = "bbox=7.40,43.72,7.44,43.75";
+    for request in [
+        format!("version=1.3.0&crs=EPSG:4326&{latitude_first}"),
+        format!("version=1.3.0&crs=urn:ogc:def:crs:EPSG::4326&{latitude_first}"),
+        format!("version=1.3.0&crs=CRS:84&{longitude_first}"),
+        format!("version=1.1.1&srs=EPSG:4326&{longitude_first}"),
+    ] {
+        let (status, body) = get(&format!(
+            "/wms?request=GetMap&layers=monaco_pois&{request}&width=256&height=256"
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{request}");
+        // longitude 7.4278 is 69.5% of the way across, latitude 43.7392 is 36% of the way down
+        assert!(is_drawn(&body, 256, 177, 92), "{request}");
+        assert!(!is_drawn(&body, 256, 92, 177), "{request}");
+    }
+}
+
+#[tokio::test]
+async fn wms_getmap_without_a_bbox_shows_the_world_in_either_axis_order() {
+    for request in ["version=1.3.0&crs=EPSG:4326", "version=1.1.1&srs=EPSG:4326"] {
+        let (_, body) = get(&format!(
+            "/wms?request=GetMap&layers=monaco_pois&{request}&width=360&height=180"
+        ))
+        .await;
+        assert!(is_drawn(&body, 360, 187, 46), "{request}");
+    }
+}
+
+#[tokio::test]
+async fn wms_getmap_refuses_a_crs_it_cannot_serve() {
+    let (status, _) = get("/wms?request=GetMap&layers=monaco_pois&version=1.3.0\
+         &crs=EPSG:32632&bbox=0,0,1,1&width=64&height=64")
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn wms_getmap_draws_the_part_of_a_symbol_that_reaches_into_the_image() {
+    // the point at 7.4278 is one pixel past the right edge, and its circle has a radius of three
+    let (status, body) = get("/wms?request=GetMap&layers=monaco_pois&version=1.1.1\
+         &srs=EPSG:4326&bbox=7.40,43.738,7.4277,43.741&width=256&height=256")
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(is_drawn(&body, 256, 255, 153));
+}
+
+#[tokio::test]
+async fn wms_getmap_refuses_an_image_outside_the_size_limits() {
+    for size in [
+        "width=4097&height=64",
+        "width=64&height=30000",
+        "width=0&height=64",
+    ] {
         let (status, _) = get(&format!(
             "/wms?request=GetMap&layers=monaco_pois&crs=EPSG:4326&bbox=0,0,1,1&{size}"
         ))
@@ -188,6 +260,47 @@ async fn wfs_getfeature_respects_bbox_and_count() {
     let (_, body) = get("/wfs?request=GetFeature&typenames=monaco_pois&count=1").await;
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["features"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn wfs_getfeature_reads_the_bbox_in_the_axis_order_of_its_crs() {
+    for bbox in [
+        "43.73,7.425,43.74,7.43,urn:ogc:def:crs:EPSG::4326",
+        "43.73,7.425,43.74,7.43,http://www.opengis.net/def/crs/EPSG/0/4326",
+        "7.425,43.73,7.43,43.74,urn:ogc:def:crs:OGC:1.3:CRS84",
+        "7.425,43.73,7.43,43.74,EPSG:4326",
+        "7.425,43.73,7.43,43.74",
+        "826547.2,5423753.7,827103.8,5425294.3,urn:ogc:def:crs:EPSG::3857",
+    ] {
+        let (status, body) = get(&format!(
+            "/wfs?request=GetFeature&typenames=monaco_pois&bbox={bbox}"
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{bbox}");
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let ids: Vec<&str> = json["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|feature| feature["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["1", "3"], "{bbox}");
+    }
+}
+
+#[tokio::test]
+async fn wfs_getfeature_refuses_a_bbox_it_cannot_read() {
+    for bbox in ["7.4,43.7,7.5", "7.4,43.7,7.5,43.8,EPSG:32632"] {
+        let (status, body) = get(&format!(
+            "/wfs?request=GetFeature&typenames=monaco_pois&bbox={bbox}"
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bbox}");
+        let xml = String::from_utf8(body).unwrap();
+        let document = roxmltree::Document::parse(&xml).unwrap();
+        let exception = descendant(document.root_element(), OWS_1_1_NAMESPACE, "Exception");
+        assert_eq!(exception.attribute("locator"), Some("bbox"), "{bbox}");
+    }
 }
 
 #[tokio::test]

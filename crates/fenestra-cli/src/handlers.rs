@@ -3,27 +3,24 @@
 use crate::coverage::{CoverageError, bbox_of, crop};
 use crate::openapi::{OPENAPI_MEDIA_TYPE, openapi_document};
 use crate::render::{Crs, bbox_to_4326, build_layer, parse_crs, project_feature, resolve_style};
-use crate::source::{Collection, SourceError};
+use crate::source::{Collection, FeatureQuery, SourceError};
 use crate::{AppState, metrics_counter};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use fenestra_core::crs::{EPSG_3857, EPSG_4326};
 use fenestra_core::mvt::mvt_feature;
-use fenestra_core::renderer::render_map;
+use fenestra_core::renderer::{render_map, symbol_overhang_pixels};
 use fenestra_core::xml::{OWS_1_1_NAMESPACE, OWS_2_0_NAMESPACE};
 use fenestra_core::{
-    BboxFilter, CollectionInfo, ConformanceDeclaration, DESCRIBE_FEATURE_TYPE_FORMAT, Feature,
-    FeatureTypeSchema, GEOJSON_OUTPUT_FORMAT, LandingPage, Link, ServiceConfig, WmsGetMapRequest,
-    WmtsGetTileRequest, describe_feature_type_xml, features_bbox, paginate_features, parse_sld,
-    sld_to_symbology, wfs_hits_xml, wmts_capabilities_xml,
+    BboxFilter, CollectionInfo, ConformanceDeclaration, DESCRIBE_FEATURE_TYPE_FORMAT, Error,
+    Feature, FeatureTypeSchema, GEOJSON_OUTPUT_FORMAT, LandingPage, Link, ServiceConfig,
+    WmsGetMapRequest, WmtsGetTileRequest, describe_feature_type_xml, features_bbox,
+    paginate_features, parse_sld, sld_to_symbology, wfs_hits_xml, wmts_capabilities_xml,
 };
 use jung_mvt::{DEFAULT_EXTENT, MVT_MEDIA_TYPE, MvtLayer, encode_tile};
 use serde::Serialize;
 use std::collections::HashMap;
-
-/// Upper bound on features pulled from the source per request.
-const FETCH_CAP: usize = 100_000;
 
 /// Media type of a GeoJSON feature or feature collection.
 const GEOJSON_MEDIA_TYPE: &str = "application/geo+json";
@@ -119,24 +116,49 @@ fn norm_bbox(b: [f64; 4]) -> BboxFilter {
     }
 }
 
-/// Fetch up to `limit` features per layer concurrently and reduce each result
-/// with `map`, keeping the order of `layers`. A layer the source cannot serve
+fn drawn_area(
+    bbox: [f64; 4],
+    crs: Crs,
+    image: &WmsGetMapRequest,
+    overhang_pixels: f64,
+) -> BboxFilter {
+    let shown = norm_bbox(bbox);
+    let overhang_x = overhang_pixels * (shown.max_x - shown.min_x) / f64::from(image.width);
+    let overhang_y = overhang_pixels * (shown.max_y - shown.min_y) / f64::from(image.height);
+    norm_bbox(bbox_to_4326(
+        [
+            shown.min_x - overhang_x,
+            shown.min_y - overhang_y,
+            shown.max_x + overhang_x,
+            shown.max_y + overhang_y,
+        ],
+        crs,
+    ))
+}
+
+fn within(bbox: BboxFilter) -> FeatureQuery {
+    FeatureQuery {
+        bbox: Some(bbox),
+        limit: None,
+    }
+}
+
+/// Fetch the features `query` selects per layer concurrently and reduce each
+/// result with `map`, keeping the order of `layers`. A layer the source cannot serve
 /// is mapped from an empty feature list.
 async fn per_layer<T: Send + 'static>(
     state: &AppState,
     layers: &[String],
-    limit: usize,
+    query: &FeatureQuery,
     map: fn(Vec<Feature>) -> T,
 ) -> Vec<T> {
     let mut tasks = tokio::task::JoinSet::new();
     for (index, layer) in layers.iter().enumerate() {
         let source = state.source.clone();
         let layer = layer.clone();
+        let query = query.clone();
         tasks.spawn(async move {
-            let features = source
-                .features(&layer, Some(limit))
-                .await
-                .unwrap_or_default();
+            let features = source.features(&layer, &query).await.unwrap_or_default();
             (index, map(features))
         });
     }
@@ -167,7 +189,7 @@ async fn config_with_layers(state: &AppState) -> ServiceConfig {
         return config;
     };
     let names: Vec<String> = collections.iter().map(|c| c.id.clone()).collect();
-    let extents = per_layer(state, &names, FETCH_CAP, extent_of).await;
+    let extents = per_layer(state, &names, &FeatureQuery::default(), extent_of).await;
     config.layers = collections
         .iter()
         .zip(extents)
@@ -210,48 +232,58 @@ async fn render_getmap(state: &AppState, kvp: &Kvp) -> Response {
         return bad_request("SLD by URL is not supported, send the document in SLD_BODY");
     }
     let layers = kvp.get("layers").unwrap_or("").to_string();
-    let bbox = kvp.get("bbox").unwrap_or("-180,-90,180,90").to_string();
-    let width = kvp.get("width").and_then(|s| s.parse().ok()).unwrap_or(256);
-    let height = kvp
+    let width: u32 = kvp.get("width").and_then(|s| s.parse().ok()).unwrap_or(256);
+    let height: u32 = kvp
         .get("height")
         .and_then(|s| s.parse().ok())
         .unwrap_or(256);
-    if width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE {
+    let image_sides = 1..=MAX_IMAGE_SIDE;
+    if !image_sides.contains(&width) || !image_sides.contains(&height) {
         return bad_request(format!(
-            "WIDTH and HEIGHT must be at most {MAX_IMAGE_SIDE}, got {width}x{height}"
+            "WIDTH and HEIGHT must be from 1 to {MAX_IMAGE_SIDE}, got {width}x{height}"
         ));
     }
-    let crs_str = kvp
-        .first(&["crs", "srs"])
-        .unwrap_or("EPSG:4326")
-        .to_string();
-    let crs = parse_crs(&crs_str);
+    let crs_name = kvp.first(&["crs", "srs"]).unwrap_or(EPSG_4326);
+    let mut request_crs = match parse_crs(crs_name) {
+        Ok(crs) => crs,
+        Err(e) => return bad_request(e),
+    };
+    // wms 1.3.0 is latitude first for EPSG:4326, wms 1.1.1 is longitude first
+    if kvp.get("version") == Some("1.3.0") && crs_name.eq_ignore_ascii_case(EPSG_4326) {
+        request_crs.latitude_first = true;
+    }
+    let crs = request_crs.crs;
+    let world = if request_crs.latitude_first {
+        "-90,-180,90,180"
+    } else {
+        "-180,-90,180,90"
+    };
 
-    let request = WmsGetMapRequest {
+    let mut request = WmsGetMapRequest {
         layers: layers.clone(),
         styles: kvp.get("styles").unwrap_or("").to_string(),
-        crs: crs_str,
-        bbox,
+        crs: crs_name.to_string(),
+        bbox: kvp.get("bbox").unwrap_or(world).to_string(),
         width,
         height,
         format: kvp.get("format").unwrap_or("image/png").to_string(),
     };
     let bbox = match request.parse_bbox() {
-        Ok(b) => b,
+        Ok(b) => request_crs.x_first(b),
         Err(e) => return bad_request(e),
     };
-    let filter = norm_bbox(bbox_to_4326(bbox, crs));
+    request.bbox = bbox.map(|value| value.to_string()).join(",");
     let sld = kvp.get("sld_body").and_then(|body| parse_sld(body).ok());
 
     let mut render_layers = Vec::new();
     for name in layers.split(',').filter(|s| !s.is_empty()) {
-        let features = match state.source.features(name, Some(FETCH_CAP)).await {
+        let style = resolve_style(sld.as_ref(), name);
+        let area = drawn_area(bbox, crs, &request, symbol_overhang_pixels(&style));
+        let features = match state.source.features(name, &within(area)).await {
             Ok(f) => f,
             Err(e) => return upstream_error(e),
         };
-        let visible = filter.filter_features(&features);
-        let style = resolve_style(sld.as_ref(), name);
-        render_layers.push(build_layer(name, &visible, crs, style));
+        render_layers.push(build_layer(name, &features, crs, style));
     }
 
     png_response(render_map(&request, &render_layers))
@@ -334,7 +366,11 @@ async fn describe_feature_type(state: &AppState, kvp: &Kvp) -> Response {
     };
 
     let names: Vec<String> = selected.iter().map(|c| c.id.clone()).collect();
-    let samples = per_layer(state, &names, 1, first_of).await;
+    let one_feature = FeatureQuery {
+        bbox: None,
+        limit: Some(1),
+    };
+    let samples = per_layer(state, &names, &one_feature, first_of).await;
     let schemas: Vec<FeatureTypeSchema> = selected
         .iter()
         .zip(&samples)
@@ -361,6 +397,21 @@ fn wfs_timestamp(time: jiff::Timestamp) -> String {
         "{:.fraction_digits$}",
         time.display_with_offset(jiff::tz::Offset::UTC)
     )
+}
+
+fn parse_wfs_bbox(value: &str) -> Result<BboxFilter, Error> {
+    let (corners, crs_name) = match value.match_indices(',').nth(3) {
+        Some((comma, _)) => (&value[..comma], value[comma + 1..].trim()),
+        None => (value, EPSG_4326),
+    };
+    let request_crs = parse_crs(crs_name)?;
+    let corners = BboxFilter::parse(corners).ok_or_else(|| {
+        Error::InvalidRequest(format!(
+            "BBOX must be four numbers and an optional CRS, got {value}"
+        ))
+    })?;
+    let bbox = request_crs.x_first([corners.min_x, corners.min_y, corners.max_x, corners.max_y]);
+    Ok(norm_bbox(bbox_to_4326(bbox, request_crs.crs)))
 }
 
 async fn get_feature(state: &AppState, kvp: &Kvp) -> Response {
@@ -397,24 +448,21 @@ async fn get_feature(state: &AppState, kvp: &Kvp) -> Response {
         .first(&["startindex", "start_index"])
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
-    let bbox_filter = kvp
-        .get("bbox")
-        .and_then(BboxFilter::parse)
-        .map(|f| norm_bbox([f.min_x, f.min_y, f.max_x, f.max_y]));
+    let query = match kvp.get("bbox").map(parse_wfs_bbox).transpose() {
+        Ok(bbox) => FeatureQuery { bbox, limit: None },
+        Err(e) => {
+            return wfs_exception(StatusCode::BAD_REQUEST, "InvalidParameterValue", "bbox", e);
+        }
+    };
 
     // numberMatched and resultType=hits both need the whole set, so the page
     // narrows the answer rather than the fetch
     let mut collected: Vec<Feature> = Vec::new();
     for name in requested_type_names(kvp) {
-        let features = match state.source.features(name, Some(FETCH_CAP)).await {
-            Ok(f) => f,
+        match state.source.features(name, &query).await {
+            Ok(features) => collected.extend(features),
             Err(e) => return upstream_error(e),
-        };
-        let features = match &bbox_filter {
-            Some(f) => f.filter_features(&features),
-            None => features,
-        };
-        collected.extend(features);
+        }
     }
 
     if hits_only {
@@ -495,18 +543,18 @@ async fn render_tile(state: &AppState, layer: &str, matrix: &str, row: u32, col:
         height: 256,
         format: "image/png".to_string(),
     };
-    let filter = norm_bbox(bbox_to_4326([min_x, min_y, max_x, max_y], Crs::WebMercator));
-    let features = match state.source.features(layer, Some(FETCH_CAP)).await {
+    let style = resolve_style(None, layer);
+    let area = drawn_area(
+        [min_x, min_y, max_x, max_y],
+        Crs::WebMercator,
+        &request,
+        symbol_overhang_pixels(&style),
+    );
+    let features = match state.source.features(layer, &within(area)).await {
         Ok(f) => f,
         Err(e) => return upstream_error(e),
     };
-    let visible = filter.filter_features(&features);
-    let render_layers = vec![build_layer(
-        layer,
-        &visible,
-        Crs::WebMercator,
-        resolve_style(None, layer),
-    )];
+    let render_layers = vec![build_layer(layer, &features, Crs::WebMercator, style)];
     png_response(render_map(&request, &render_layers))
 }
 
@@ -856,16 +904,16 @@ pub async fn items(
         .and_then(BboxFilter::parse)
         .map(|f| norm_bbox([f.min_x, f.min_y, f.max_x, f.max_y]));
 
-    let features = match state.source.features(&id, Some(FETCH_CAP)).await {
+    let query = FeatureQuery {
+        bbox: bbox_filter,
+        limit: None,
+    };
+    let features = match state.source.features(&id, &query).await {
         Ok(f) => f,
         Err(e) => return source_error(e),
     };
-    let features = match &bbox_filter {
-        Some(f) => f.filter_features(&features),
-        None => features,
-    };
     let mut page = paginate_features(&features, offset, limit);
-    let href = |offset| items_href(&state.base_url, &id, limit, offset, bbox_filter.as_ref());
+    let href = |offset| items_href(&state.base_url, &id, limit, offset, query.bbox.as_ref());
     page.links = vec![link(
         href(offset),
         "self",
@@ -961,19 +1009,17 @@ pub async fn collection_tile(
         Ok(t) => t,
         Err(e) => return bad_request(e),
     };
-    let features = match state.source.features(&id, Some(FETCH_CAP)).await {
+    let (min_x, min_y, max_x, max_y) = tile.tile_bounds();
+    let bbox = [min_x, min_y, max_x, max_y];
+    let tile_area = norm_bbox(bbox_to_4326(bbox, Crs::WebMercator));
+    let features = match state.source.features(&id, &within(tile_area)).await {
         Ok(f) => f,
         Err(e) => return source_error(e),
     };
-
-    let (min_x, min_y, max_x, max_y) = tile.tile_bounds();
-    let bbox = [min_x, min_y, max_x, max_y];
-    let filter = norm_bbox(bbox_to_4326(bbox, Crs::WebMercator));
     let layer = MvtLayer {
         name: id,
         extent: DEFAULT_EXTENT,
-        features: filter
-            .filter_features(&features)
+        features: features
             .iter()
             .map(|feature| project_feature(feature, Crs::WebMercator))
             .filter_map(|feature| mvt_feature(&feature))

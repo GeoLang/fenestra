@@ -49,6 +49,30 @@ impl Default for Backend {
     }
 }
 
+const UNSTYLED_POINT_SIZE: f32 = 6.0;
+const DEFAULT_POINT_SIZE: f64 = 8.0;
+const DEFAULT_STROKE_WIDTH: f64 = 1.0;
+
+pub fn symbol_overhang_pixels(style: &Style) -> f64 {
+    if style.rules.is_empty() {
+        return f64::from(UNSTYLED_POINT_SIZE) / 2.0;
+    }
+    style
+        .rules
+        .iter()
+        .flat_map(|rule| &rule.symbolizers)
+        .map(|symbolizer| match symbolizer {
+            Symbolizer::Point(point) => point.graphic.size.unwrap_or(DEFAULT_POINT_SIZE) / 2.0,
+            Symbolizer::Line(line) => line.stroke.width.unwrap_or(DEFAULT_STROKE_WIDTH) / 2.0,
+            Symbolizer::Polygon(polygon) => {
+                let stroke_width = polygon.stroke.as_ref().and_then(|stroke| stroke.width);
+                stroke_width.unwrap_or(DEFAULT_STROKE_WIDTH) / 2.0
+            }
+            Symbolizer::Text(_) => 0.0,
+        })
+        .fold(0.0, f64::max)
+}
+
 /// Render features to a PNG image for WMS GetMap using the default backend.
 pub fn render_map(request: &WmsGetMapRequest, layers: &[RenderLayer]) -> Vec<u8> {
     render_map_with_backend(request, layers, Backend::default())
@@ -265,7 +289,7 @@ mod cpu {
     ) {
         match symbolizer {
             Symbolizer::Point(ps) => {
-                let size = ps.graphic.size.unwrap_or(8.0) as f32;
+                let size = ps.graphic.size.unwrap_or(DEFAULT_POINT_SIZE) as f32;
                 let color = ps
                     .graphic
                     .mark
@@ -278,7 +302,7 @@ mod cpu {
             }
             Symbolizer::Line(ls) => {
                 let color = stroke_color(&ls.stroke);
-                let width = ls.stroke.width.unwrap_or(1.0) as f32;
+                let width = ls.stroke.width.unwrap_or(DEFAULT_STROKE_WIDTH) as f32;
                 render_lines(pixmap, geom, transform, color, width);
             }
             Symbolizer::Polygon(ps) => {
@@ -292,7 +316,11 @@ mod cpu {
                     .as_ref()
                     .map(stroke_color)
                     .unwrap_or(tiny_skia::Color::BLACK);
-                let width = ps.stroke.as_ref().and_then(|s| s.width).unwrap_or(1.0) as f32;
+                let width = ps
+                    .stroke
+                    .as_ref()
+                    .and_then(|s| s.width)
+                    .unwrap_or(DEFAULT_STROKE_WIDTH) as f32;
                 render_polygons(pixmap, geom, transform, fill, stroke, width);
             }
             Symbolizer::Text(ts) => {
@@ -450,7 +478,7 @@ mod cpu {
     ) {
         match geom {
             Geometry::Point { .. } | Geometry::MultiPoint { .. } => {
-                render_points(pixmap, geom, transform, 6.0, fill);
+                render_points(pixmap, geom, transform, UNSTYLED_POINT_SIZE, fill);
             }
             Geometry::LineString { .. } | Geometry::MultiLineString { .. } => {
                 render_lines(pixmap, geom, transform, stroke, 1.5);

@@ -4,11 +4,17 @@
 //! branch is `main` when present, otherwise the first branch.
 
 use async_trait::async_trait;
-use fenestra_core::{Feature, FeatureCollection};
+use fenestra_core::{BboxFilter, Feature, FeatureCollection};
 use serde::Deserialize;
 
-/// Rows Ptolemy's GeoJSON export returns when the request sets no limit.
-const PTOLEMY_EXPORT_PAGE: usize = 10_000;
+// ptolemy answers a higher limit with this many rows and no error
+const PTOLEMY_PAGE: usize = 10_000;
+
+#[derive(Debug, Clone, Default)]
+pub struct FeatureQuery {
+    pub bbox: Option<BboxFilter>,
+    pub limit: Option<usize>,
+}
 
 /// Metadata about an available collection (a Ptolemy dataset).
 #[derive(Debug, Clone)]
@@ -44,18 +50,18 @@ pub trait FeatureSource: Send + Sync {
     /// List available collections.
     async fn collections(&self) -> Result<Vec<Collection>, SourceError>;
 
-    /// Fetch features for a layer, up to `limit` (None means source default).
+    /// Fetch every feature of a layer that intersects the query's bbox, up to
+    /// its limit.
     async fn features(
         &self,
         layer: &str,
-        limit: Option<usize>,
+        query: &FeatureQuery,
     ) -> Result<Vec<Feature>, SourceError>;
 
-    /// Fetch one feature of a layer by its id. The default scans the layer, so
-    /// a source whose default page is smaller than a layer must override it.
+    /// Fetch one feature of a layer by its id. The default scans the layer.
     async fn feature(&self, layer: &str, id: &str) -> Result<Option<Feature>, SourceError> {
         Ok(self
-            .features(layer, None)
+            .features(layer, &FeatureQuery::default())
             .await?
             .into_iter()
             .find(|f| f.id.as_deref() == Some(id)))
@@ -137,7 +143,7 @@ impl PtolemyFeatureSource {
             .ok_or_else(|| SourceError::NotFound(format!("branch for dataset {dataset_id}")))
     }
 
-    async fn export(&self, url: &str) -> Result<Vec<Feature>, SourceError> {
+    async fn feature_page(&self, url: &str) -> Result<Vec<Feature>, SourceError> {
         let fc: FeatureCollection = self
             .client
             .get(url)
@@ -169,33 +175,55 @@ impl FeatureSource for PtolemyFeatureSource {
     async fn features(
         &self,
         layer: &str,
-        limit: Option<usize>,
+        query: &FeatureQuery,
     ) -> Result<Vec<Feature>, SourceError> {
         let dataset_id = self.dataset_id(layer).await?;
         let branch_id = self.branch_id(&dataset_id).await?;
-        let mut url = format!("{}/api/v1/branches/{branch_id}/export/geojson", self.base);
-        if let Some(limit) = limit {
-            url.push_str(&format!("?limit={limit}"));
+        let mut url = format!(
+            "{}/api/v1/ogc/collections/{dataset_id}/items?branch={branch_id}",
+            self.base
+        );
+        if let Some(bbox) = &query.bbox {
+            url.push_str(&format!(
+                "&bbox={},{},{},{}",
+                bbox.min_x, bbox.min_y, bbox.max_x, bbox.max_y
+            ));
         }
-        self.export(&url).await
+        let mut features = Vec::new();
+        loop {
+            let page_limit = query.limit.map_or(PTOLEMY_PAGE, |limit| {
+                PTOLEMY_PAGE.min(limit - features.len())
+            });
+            let page = self
+                .feature_page(&format!(
+                    "{url}&limit={page_limit}&offset={}",
+                    features.len()
+                ))
+                .await?;
+            let is_last = page.len() < PTOLEMY_PAGE;
+            features.extend(page);
+            if is_last || query.limit == Some(features.len()) {
+                return Ok(features);
+            }
+        }
     }
 
-    // the export endpoint has no id filter and caps an unlimited request at
-    // PTOLEMY_EXPORT_PAGE, so the lookup walks the branch a page at a time
+    // the export endpoint has no id filter, so the lookup walks the branch a
+    // page at a time
     async fn feature(&self, layer: &str, id: &str) -> Result<Option<Feature>, SourceError> {
         let dataset_id = self.dataset_id(layer).await?;
         let branch_id = self.branch_id(&dataset_id).await?;
         let mut offset = 0;
         loop {
             let url = format!(
-                "{}/api/v1/branches/{branch_id}/export/geojson?limit={PTOLEMY_EXPORT_PAGE}&offset={offset}",
+                "{}/api/v1/branches/{branch_id}/export/geojson?limit={PTOLEMY_PAGE}&offset={offset}",
                 self.base
             );
-            let page = self.export(&url).await?;
+            let page = self.feature_page(&url).await?;
             if let Some(found) = page.iter().find(|f| f.id.as_deref() == Some(id)) {
                 return Ok(Some(found.clone()));
             }
-            if page.len() < PTOLEMY_EXPORT_PAGE {
+            if page.len() < PTOLEMY_PAGE {
                 return Ok(None);
             }
             offset += page.len();

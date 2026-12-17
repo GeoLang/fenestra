@@ -217,45 +217,6 @@ impl BboxFilter {
             None
         }
     }
-
-    /// Check if a point is within this bounding box.
-    pub fn contains_point(&self, x: f64, y: f64) -> bool {
-        x >= self.min_x && x <= self.max_x && y >= self.min_y && y <= self.max_y
-    }
-
-    /// Filter features by bounding box.
-    pub fn filter_features(&self, features: &[Feature]) -> Vec<Feature> {
-        features
-            .iter()
-            .filter(|f| self.feature_intersects(f))
-            .cloned()
-            .collect()
-    }
-
-    fn feature_intersects(&self, feature: &Feature) -> bool {
-        match &feature.geometry {
-            Some(Geometry::Point { coordinates }) => {
-                self.contains_point(coordinates[0], coordinates[1])
-            }
-            Some(Geometry::LineString { coordinates }) => {
-                coordinates.iter().any(|c| self.contains_point(c[0], c[1]))
-            }
-            Some(Geometry::Polygon { coordinates }) => coordinates
-                .iter()
-                .any(|ring| ring.iter().any(|c| self.contains_point(c[0], c[1]))),
-            Some(Geometry::MultiPoint { coordinates }) => {
-                coordinates.iter().any(|c| self.contains_point(c[0], c[1]))
-            }
-            Some(Geometry::MultiLineString { coordinates }) => coordinates
-                .iter()
-                .any(|ls| ls.iter().any(|c| self.contains_point(c[0], c[1]))),
-            Some(Geometry::MultiPolygon { coordinates }) => coordinates.iter().any(|poly| {
-                poly.iter()
-                    .any(|ring| ring.iter().any(|c| self.contains_point(c[0], c[1])))
-            }),
-            None => false,
-        }
-    }
 }
 
 /// Extent of these features as `[min_x, min_y, max_x, max_y]`, `None` when
@@ -338,33 +299,6 @@ mod tests {
         let fc = FeatureCollection::new(features);
         assert_eq!(fc.number_matched, Some(2));
         assert_eq!(fc.features.len(), 2);
-    }
-
-    #[test]
-    fn test_bbox_filter() {
-        let bbox = BboxFilter::parse("0,0,10,10").unwrap();
-        assert!(bbox.contains_point(5.0, 5.0));
-        assert!(!bbox.contains_point(11.0, 5.0));
-
-        let features = vec![
-            Feature::new(
-                Some("in".to_string()),
-                Geometry::Point {
-                    coordinates: [5.0, 5.0],
-                },
-                json!({}),
-            ),
-            Feature::new(
-                Some("out".to_string()),
-                Geometry::Point {
-                    coordinates: [15.0, 15.0],
-                },
-                json!({}),
-            ),
-        ];
-        let filtered = bbox.filter_features(&features);
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].id, Some("in".to_string()));
     }
 
     #[test]

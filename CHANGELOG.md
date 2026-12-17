@@ -11,6 +11,19 @@ All notable changes to this project will be documented in this file.
   `SLD_BODY`.
 - 2026-12-17: WMS GetMap answers 400 when `WIDTH` or `HEIGHT` is over 4096.
 
+### Fixed
+
+- 2026-12-17: layers with more than 10,000 features are served whole. Maps,
+  tiles, WFS, items and layer extents used the first 10,000 by id, and
+  `numberMatched` was 10000. Needs a Ptolemy from 2026-12-17 or later.
+- 2026-12-17: a polygon or line with no vertex inside the view is drawn and
+  returned. It disappeared when zoomed in. A point symbol just outside a WMS
+  image or WMTS tile is no longer cut at the edge.
+- 2026-12-17: WMS 1.3.0 reads an EPSG:4326 `BBOX` latitude first, where a client
+  that follows the standard got a blank image. The WFS `BBOX` is read in the CRS
+  it names, which was ignored. A WMS or WFS CRS other than 4326, CRS84 or 3857
+  answers 400, and so does a WFS `BBOX` that is not four numbers.
+
 ### Changed
 
 - 2026-12-01: CPU labels are drawn with `jung-core`'s `FontFace` in place of

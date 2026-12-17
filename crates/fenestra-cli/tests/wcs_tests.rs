@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use fenestra_cli::coverage::CoverageCatalog;
-use fenestra_cli::source::{Collection, FeatureSource, SourceError};
+use fenestra_cli::source::{Collection, FeatureQuery, FeatureSource, SourceError};
 use fenestra_cli::{AppState, build_router};
 use fenestra_core::Feature;
 use std::sync::Arc;
@@ -22,7 +22,7 @@ impl FeatureSource for EmptySource {
     async fn features(
         &self,
         layer: &str,
-        _limit: Option<usize>,
+        _query: &FeatureQuery,
     ) -> Result<Vec<Feature>, SourceError> {
         Err(SourceError::NotFound(layer.to_string()))
     }
