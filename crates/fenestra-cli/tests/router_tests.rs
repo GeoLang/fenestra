@@ -134,6 +134,34 @@ async fn wms_getmap_empty_bbox_is_blank() {
 }
 
 #[tokio::test]
+async fn wms_getmap_refuses_an_image_past_the_size_cap() {
+    for size in ["width=4097&height=64", "width=64&height=30000"] {
+        let (status, _) = get(&format!(
+            "/wms?request=GetMap&layers=monaco_pois&crs=EPSG:4326&bbox=0,0,1,1&{size}"
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{size}");
+    }
+}
+
+#[tokio::test]
+async fn wms_getmap_does_not_fetch_an_sld_url() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+
+    let (status, _) = get(&format!(
+        "/wms?request=GetMap&layers=monaco_pois&crs=EPSG:4326&bbox=0,0,1,1\
+         &width=64&height=64&SLD=http://{address}/style.sld"
+    ))
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let connection =
+        tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept()).await;
+    assert!(connection.is_err(), "the SLD address was connected to");
+}
+
+#[tokio::test]
 async fn wfs_getfeature_returns_seeded_features() {
     let (status, body) = get("/wfs?request=GetFeature&typenames=monaco_pois").await;
     assert_eq!(status, StatusCode::OK);

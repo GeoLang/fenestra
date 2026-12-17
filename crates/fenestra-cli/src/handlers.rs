@@ -203,18 +203,12 @@ pub async fn wms(
     }
 }
 
-async fn load_sld(kvp: &Kvp) -> Option<fenestra_core::StyledLayerDescriptor> {
-    if let Some(body) = kvp.get("sld_body") {
-        return parse_sld(body).ok();
-    }
-    if let Some(url) = kvp.get("sld") {
-        let text = reqwest::get(url).await.ok()?.text().await.ok()?;
-        return parse_sld(&text).ok();
-    }
-    None
-}
+const MAX_IMAGE_SIDE: u32 = 4096;
 
 async fn render_getmap(state: &AppState, kvp: &Kvp) -> Response {
+    if kvp.get("sld").is_some() {
+        return bad_request("SLD by URL is not supported, send the document in SLD_BODY");
+    }
     let layers = kvp.get("layers").unwrap_or("").to_string();
     let bbox = kvp.get("bbox").unwrap_or("-180,-90,180,90").to_string();
     let width = kvp.get("width").and_then(|s| s.parse().ok()).unwrap_or(256);
@@ -222,6 +216,11 @@ async fn render_getmap(state: &AppState, kvp: &Kvp) -> Response {
         .get("height")
         .and_then(|s| s.parse().ok())
         .unwrap_or(256);
+    if width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE {
+        return bad_request(format!(
+            "WIDTH and HEIGHT must be at most {MAX_IMAGE_SIDE}, got {width}x{height}"
+        ));
+    }
     let crs_str = kvp
         .first(&["crs", "srs"])
         .unwrap_or("EPSG:4326")
@@ -242,7 +241,7 @@ async fn render_getmap(state: &AppState, kvp: &Kvp) -> Response {
         Err(e) => return bad_request(e),
     };
     let filter = norm_bbox(bbox_to_4326(bbox, crs));
-    let sld = load_sld(kvp).await;
+    let sld = kvp.get("sld_body").and_then(|body| parse_sld(body).ok());
 
     let mut render_layers = Vec::new();
     for name in layers.split(',').filter(|s| !s.is_empty()) {

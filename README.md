@@ -9,7 +9,7 @@ OGC services gateway for the GeoLang GIS stack, the GeoLang counterpart to GeoSe
 
 ## Features
 
-- **WMS 1.3.0.** GetCapabilities and GetMap, rendered to PNG in EPSG:4326 or EPSG:3857. Output is always PNG, and `FORMAT` and `STYLES` are parsed and ignored. There are no stored styles, so a styled GetMap carries the SLD itself: `SLD_BODY` holds an inline document and `SLD` holds a URL the server fetches. The NamedLayer whose name matches the requested layer is used, otherwise the first one. No GetFeatureInfo.
+- **WMS 1.3.0.** GetCapabilities and GetMap, rendered to PNG in EPSG:4326 or EPSG:3857. Output is always PNG, and `FORMAT` and `STYLES` are parsed and ignored. There are no stored styles, so a styled GetMap has the SLD itself in `SLD_BODY`. An `SLD=<url>` parameter gets 400, and so does a `WIDTH` or `HEIGHT` over 4096. The NamedLayer whose name matches the requested layer is used, otherwise the first one. No GetFeatureInfo.
 - **WFS 2.0.0 KVP.** GetCapabilities, DescribeFeatureType, and GetFeature with bbox filtering, `COUNT`/`STARTINDEX` paging and `RESULTTYPE=hits`. Features come back as GeoJSON. An `OUTPUTFORMAT` other than `application/json` or its aliases, or an `SRSNAME` other than EPSG:4326, gets an OWS ExceptionReport. DescribeFeatureType reads property names and types off the first feature of each collection, so a collection with mixed properties is described by that one feature.
 - **WMTS 1.0.0.** GetCapabilities and GetTile, KVP and RESTful, on WebMercatorQuad levels 0 to 18. Tiles go through the WMS render path unstyled.
 - **WCS 2.0.1 core, KVP.** GetCapabilities, DescribeCoverage, and GetCoverage with bbox subsetting in the native CRS, returned as GeoTIFF. Each GeoTIFF file in `COVERAGE_DIR` is one coverage, and its id is the file stem. Single-band float64 only, with no reprojection or scaling. A file without a CRS geokey is declared EPSG:4326.
@@ -51,7 +51,7 @@ With the binary installed, use `fenestra serve` in place of `cargo run`.
 - `GET /metrics`: Prometheus metrics
 - `GET /wms?SERVICE=WMS&REQUEST=GetCapabilities`
 - `GET /wms?SERVICE=WMS&REQUEST=GetMap&LAYERS=...&BBOX=...&WIDTH=256&HEIGHT=256&FORMAT=image/png`
-- `GET /wms?SERVICE=WMS&REQUEST=GetMap&LAYERS=...&SLD_BODY=<url-encoded SLD>`: `SLD=<url>` fetches the document instead
+- `GET /wms?SERVICE=WMS&REQUEST=GetMap&LAYERS=...&SLD_BODY=<url-encoded SLD>`: the map in the style of that document
 - `GET /wfs?SERVICE=WFS&REQUEST=GetCapabilities`
 - `GET /wfs?SERVICE=WFS&REQUEST=DescribeFeatureType&TYPENAMES=roads`: every feature type when `TYPENAMES` is omitted
 - `GET /wfs?SERVICE=WFS&REQUEST=GetFeature&TYPENAMES=roads&COUNT=10&STARTINDEX=20`

@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- 2026-12-17: WMS GetMap answers 400 to an `SLD=<url>` parameter, where it
+  fetched any address from inside the server's network. Send the document in
+  `SLD_BODY`.
+- 2026-12-17: WMS GetMap answers 400 when `WIDTH` or `HEIGHT` is over 4096.
+
 ### Changed
 
 - 2026-12-01: CPU labels are drawn with `jung-core`'s `FontFace` in place of
