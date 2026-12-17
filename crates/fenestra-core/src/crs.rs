@@ -12,6 +12,8 @@ pub const EPSG_3857_URN: &str = "urn:ogc:def:crs:EPSG::3857";
 
 const EARTH_RADIUS: f64 = 6_378_137.0;
 
+pub const METERS_PER_DEGREE: f64 = EARTH_RADIUS * std::f64::consts::PI / 180.0;
+
 /// Latitude beyond which the mercator projection runs off to infinity.
 const MERCATOR_LATITUDE_LIMIT: f64 = 89.99;
 

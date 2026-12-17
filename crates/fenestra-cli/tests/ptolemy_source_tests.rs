@@ -175,8 +175,9 @@ async fn a_polygon_with_no_vertex_in_the_view_is_drawn() {
         let mut reader = png::Decoder::new(&image[..]).read_info().unwrap();
         let mut pixels = vec![0; reader.output_buffer_size()];
         reader.next_frame(&mut pixels).unwrap();
-        let centre = (128 * 256 + 128) * 4;
-        assert_ne!(pixels[centre..centre + 4], [255, 255, 255, 255], "{view}");
+        let centre = &pixels[(128 * 256 + 128) * 4..][..4];
+        assert_ne!(centre, [255, 255, 255, 255], "{view}");
+        assert_ne!(centre, [0, 0, 0, 0], "{view}");
     }
 }
 
@@ -215,5 +216,56 @@ async fn a_vector_tile_keeps_a_polygon_with_no_vertex_in_it() {
     let expected = [7.3828125, 43.7075936, 7.4707031, 43.7710938];
     for (requested, expected) in stub.requested_bbox().iter().zip(expected) {
         assert!((requested - expected).abs() < 1e-6, "{requested}");
+    }
+}
+
+#[tokio::test]
+async fn elevations_collections_and_empty_points_do_not_fail_the_layer() {
+    let feature = |id: &str, geometry: Value| json!({"type": "Feature", "id": id, "geometry": geometry, "properties": {"id": id}});
+    let app = StubPtolemy::new(vec![
+        feature(
+            "1",
+            json!({"type": "LineString", "coordinates": [[7.0, 43.0, 12.5], [8.0, 44.0, 13.0]]}),
+        ),
+        feature(
+            "2",
+            json!({"type": "GeometryCollection", "geometries": [
+                {"type": "Point", "coordinates": [7.5, 43.5, 4.0]},
+                {"type": "Polygon", "coordinates": [[[7.0, 43.0], [8.0, 43.0], [8.0, 44.0], [7.0, 43.0]]]},
+            ]}),
+        ),
+        feature("3", json!({"type": "Point", "coordinates": []})),
+        feature("4", json!({"type": "Point", "coordinates": [7.0, 43.0]})),
+    ])
+    .fenestra()
+    .await;
+
+    let page = fetch(&app, "/ogc/collections/parcels/items").await;
+    let page: Value = serde_json::from_slice(&page).unwrap();
+    let geometries: Vec<&Value> = page["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|feature| &feature["geometry"])
+        .collect();
+    assert_eq!(
+        geometries,
+        [
+            &json!({"type": "LineString", "coordinates": [[7.0, 43.0], [8.0, 44.0]]}),
+            &json!({"type": "GeometryCollection", "geometries": [
+                {"type": "Point", "coordinates": [7.5, 43.5]},
+                {"type": "Polygon", "coordinates": [[[7.0, 43.0], [8.0, 43.0], [8.0, 44.0], [7.0, 43.0]]]},
+            ]}),
+            &Value::Null,
+            &json!({"type": "Point", "coordinates": [7.0, 43.0]}),
+        ]
+    );
+
+    for uri in [
+        "/wms?request=GetMap&layers=parcels&srs=EPSG:3857&bbox=700000,5300000,900000,5500000",
+        "/ogc/collections/parcels/tiles/WebMercatorQuad/12/1493/2132",
+        "/wfs?request=GetCapabilities",
+    ] {
+        fetch(&app, uri).await;
     }
 }

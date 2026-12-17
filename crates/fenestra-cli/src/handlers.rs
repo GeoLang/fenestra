@@ -9,14 +9,15 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use fenestra_core::crs::{EPSG_3857, EPSG_4326};
-use fenestra_core::mvt::mvt_feature;
+use fenestra_core::mvt::mvt_features;
 use fenestra_core::renderer::{render_map, symbol_overhang_pixels};
 use fenestra_core::xml::{OWS_1_1_NAMESPACE, OWS_2_0_NAMESPACE};
 use fenestra_core::{
     BboxFilter, CollectionInfo, ConformanceDeclaration, DESCRIBE_FEATURE_TYPE_FORMAT, Error,
-    Feature, FeatureTypeSchema, GEOJSON_OUTPUT_FORMAT, LandingPage, Link, ServiceConfig,
-    WmsGetMapRequest, WmtsGetTileRequest, describe_feature_type_xml, features_bbox,
-    paginate_features, parse_sld, sld_to_symbology, wfs_hits_xml, wmts_capabilities_xml,
+    Feature, FeatureTypeSchema, GEOJSON_OUTPUT_FORMAT, LandingPage, Link, ServiceConfig, Style,
+    TRANSPARENT_BACKGROUND, WHITE_BACKGROUND, WmsGetMapRequest, WmtsGetTileRequest,
+    describe_feature_type_xml, features_bbox, paginate_features, parse_sld, sld_to_symbology,
+    wfs_hits_xml, wmts_capabilities_xml,
 };
 use jung_mvt::{DEFAULT_EXTENT, MVT_MEDIA_TYPE, MvtLayer, encode_tile};
 use serde::Serialize;
@@ -27,9 +28,6 @@ const GEOJSON_MEDIA_TYPE: &str = "application/geo+json";
 
 /// The only tile matrix set the vector tile route serves.
 const WEB_MERCATOR_QUAD: &str = "WebMercatorQuad";
-
-/// Highest zoom level of the WebMercatorQuad tile matrix set.
-const MAX_TILE_MATRIX: u32 = 24;
 
 /// Features per page when no `limit` is given.
 const DEFAULT_ITEMS_LIMIT: usize = 10;
@@ -98,6 +96,24 @@ fn source_error(err: SourceError) -> Response {
     }
 }
 
+fn ows_exception(
+    status: StatusCode,
+    code: &str,
+    locator: &str,
+    message: impl std::fmt::Display,
+) -> Response {
+    (
+        status,
+        [("content-type", "application/xml")],
+        fenestra_core::ows_exception_xml(OWS_1_1_NAMESPACE, code, locator, &message.to_string()),
+    )
+        .into_response()
+}
+
+fn upstream_exception(err: SourceError) -> Response {
+    ows_exception(StatusCode::BAD_GATEWAY, "NoApplicableCode", "request", err)
+}
+
 /// Serialize a body as JSON under a media type of its own.
 fn json_response(content_type: &'static str, body: &impl Serialize) -> Response {
     match serde_json::to_vec(body) {
@@ -143,34 +159,35 @@ fn within(bbox: BboxFilter) -> FeatureQuery {
     }
 }
 
-/// Fetch the features `query` selects per layer concurrently and reduce each
-/// result with `map`, keeping the order of `layers`. A layer the source cannot serve
-/// is mapped from an empty feature list.
 async fn per_layer<T: Send + 'static>(
     state: &AppState,
     layers: &[String],
     query: &FeatureQuery,
     map: fn(Vec<Feature>) -> T,
-) -> Vec<T> {
+) -> Result<Vec<T>, SourceError> {
     let mut tasks = tokio::task::JoinSet::new();
     for (index, layer) in layers.iter().enumerate() {
         let source = state.source.clone();
         let layer = layer.clone();
         let query = query.clone();
         tasks.spawn(async move {
-            let features = source.features(&layer, &query).await.unwrap_or_default();
-            (index, map(features))
+            let mapped = match source.features(&layer, &query).await {
+                Ok(features) => Ok(map(features)),
+                Err(SourceError::NotFound(_)) => Ok(map(Vec::new())),
+                Err(e) => Err(e),
+            };
+            (index, mapped)
         });
     }
     let mut results: Vec<Option<T>> = (0..layers.len()).map(|_| None).collect();
     while let Some(joined) = tasks.join_next().await {
         let (index, value) = joined.expect("layer fetch task");
-        results[index] = Some(value);
+        results[index] = Some(value?);
     }
-    results
+    Ok(results
         .into_iter()
         .map(|value| value.expect("every layer mapped"))
-        .collect()
+        .collect())
 }
 
 fn extent_of(features: Vec<Feature>) -> [f64; 4] {
@@ -183,13 +200,11 @@ fn first_of(features: Vec<Feature>) -> Option<Feature> {
 
 /// Build the capabilities view of the source: one layer per collection, with
 /// the extent of its features.
-async fn config_with_layers(state: &AppState) -> ServiceConfig {
+async fn config_with_layers(state: &AppState) -> Result<ServiceConfig, SourceError> {
     let mut config = ServiceConfig::default();
-    let Ok(collections) = state.source.collections().await else {
-        return config;
-    };
+    let collections = state.source.collections().await?;
     let names: Vec<String> = collections.iter().map(|c| c.id.clone()).collect();
-    let extents = per_layer(state, &names, &FeatureQuery::default(), extent_of).await;
+    let extents = per_layer(state, &names, &FeatureQuery::default(), extent_of).await?;
     config.layers = collections
         .iter()
         .zip(extents)
@@ -201,7 +216,7 @@ async fn config_with_layers(state: &AppState) -> ServiceConfig {
             source: String::new(),
         })
         .collect();
-    config
+    Ok(config)
 }
 
 // ─── WMS ─────────────────────────────────────────────────────────────────────
@@ -214,7 +229,10 @@ pub async fn wms(
     let kvp = Kvp::new(raw);
     match kvp.get("request").unwrap_or("GetCapabilities") {
         "GetCapabilities" => {
-            let config = config_with_layers(&state).await;
+            let config = match config_with_layers(&state).await {
+                Ok(config) => config,
+                Err(e) => return upstream_exception(e),
+            };
             xml_response(fenestra_core::capabilities::wms_capabilities_xml(
                 &config,
                 &state.base_url,
@@ -223,6 +241,42 @@ pub async fn wms(
         "GetMap" => render_getmap(&state, &kvp).await,
         other => bad_request(format!("Unsupported WMS request: {other}")),
     }
+}
+
+fn map_background(kvp: &Kvp) -> Result<[u8; 4], Error> {
+    let transparent = kvp.get("transparent").unwrap_or("FALSE");
+    if transparent.eq_ignore_ascii_case("TRUE") {
+        return Ok(TRANSPARENT_BACKGROUND);
+    }
+    if !transparent.eq_ignore_ascii_case("FALSE") {
+        return Err(Error::InvalidRequest(format!(
+            "TRANSPARENT must be TRUE or FALSE, got {transparent}"
+        )));
+    }
+    let Some(color) = kvp.get("bgcolor") else {
+        return Ok(WHITE_BACKGROUND);
+    };
+    let [_, red, green, blue] = color
+        .strip_prefix("0x")
+        .or_else(|| color.strip_prefix("0X"))
+        .filter(|digits| digits.len() == 6)
+        .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+        .ok_or_else(|| {
+            Error::InvalidRequest(format!("BGCOLOR must be written as 0xRRGGBB, got {color}"))
+        })?
+        .to_be_bytes();
+    Ok([red, green, blue, 255])
+}
+
+fn requested_styles(kvp: &Kvp, layers: &[&str]) -> Result<Vec<Style>, Error> {
+    let Some(document) = kvp.get("sld_body") else {
+        return Ok(vec![Style::default(); layers.len()]);
+    };
+    let sld = parse_sld(document)?;
+    layers
+        .iter()
+        .map(|layer| resolve_style(&sld, layer))
+        .collect()
 }
 
 const MAX_IMAGE_SIDE: u32 = 4096;
@@ -259,25 +313,48 @@ async fn render_getmap(state: &AppState, kvp: &Kvp) -> Response {
         "-180,-90,180,90"
     };
 
+    let background = match map_background(kvp) {
+        Ok(background) => background,
+        Err(e) => {
+            return ows_exception(
+                StatusCode::BAD_REQUEST,
+                "InvalidParameterValue",
+                "request",
+                e,
+            );
+        }
+    };
+    let layer_names: Vec<&str> = layers.split(',').filter(|s| !s.is_empty()).collect();
+    let styles = match requested_styles(kvp, &layer_names) {
+        Ok(styles) => styles,
+        Err(e) => {
+            return ows_exception(
+                StatusCode::BAD_REQUEST,
+                "InvalidParameterValue",
+                "sld_body",
+                e,
+            );
+        }
+    };
+
     let mut request = WmsGetMapRequest {
         layers: layers.clone(),
         styles: kvp.get("styles").unwrap_or("").to_string(),
-        crs: crs_name.to_string(),
+        crs: crs.epsg_name().to_string(),
         bbox: kvp.get("bbox").unwrap_or(world).to_string(),
         width,
         height,
         format: kvp.get("format").unwrap_or("image/png").to_string(),
+        background,
     };
     let bbox = match request.parse_bbox() {
         Ok(b) => request_crs.x_first(b),
         Err(e) => return bad_request(e),
     };
     request.bbox = bbox.map(|value| value.to_string()).join(",");
-    let sld = kvp.get("sld_body").and_then(|body| parse_sld(body).ok());
 
     let mut render_layers = Vec::new();
-    for name in layers.split(',').filter(|s| !s.is_empty()) {
-        let style = resolve_style(sld.as_ref(), name);
+    for (name, style) in layer_names.into_iter().zip(styles) {
         let area = drawn_area(bbox, crs, &request, symbol_overhang_pixels(&style));
         let features = match state.source.features(name, &within(area)).await {
             Ok(f) => f,
@@ -299,7 +376,10 @@ pub async fn wfs(
     let kvp = Kvp::new(raw);
     match kvp.get("request").unwrap_or("GetCapabilities") {
         "GetCapabilities" => {
-            let config = config_with_layers(&state).await;
+            let config = match config_with_layers(&state).await {
+                Ok(config) => config,
+                Err(e) => return upstream_exception(e),
+            };
             xml_response(fenestra_core::capabilities::wfs_capabilities_xml(
                 &config,
                 &state.base_url,
@@ -307,28 +387,13 @@ pub async fn wfs(
         }
         "DescribeFeatureType" => describe_feature_type(&state, &kvp).await,
         "GetFeature" => get_feature(&state, &kvp).await,
-        other => wfs_exception(
+        other => ows_exception(
             StatusCode::BAD_REQUEST,
             "OperationNotSupported",
             "request",
             format!("Unsupported WFS request: {other}"),
         ),
     }
-}
-
-/// OWS ExceptionReport response in the OWS Common version WFS 2.0 is bound to.
-fn wfs_exception(
-    status: StatusCode,
-    code: &str,
-    locator: &str,
-    message: impl std::fmt::Display,
-) -> Response {
-    (
-        status,
-        [("content-type", "application/xml")],
-        fenestra_core::ows_exception_xml(OWS_1_1_NAMESPACE, code, locator, &message.to_string()),
-    )
-        .into_response()
 }
 
 /// The type names a WFS request asks for, with any namespace prefix dropped.
@@ -353,7 +418,7 @@ async fn describe_feature_type(state: &AppState, kvp: &Kvp) -> Response {
         let mut selected = Vec::new();
         for name in requested {
             let Some(collection) = collections.iter().find(|c| c.id == name) else {
-                return wfs_exception(
+                return ows_exception(
                     StatusCode::NOT_FOUND,
                     "InvalidParameterValue",
                     "typeNames",
@@ -370,7 +435,10 @@ async fn describe_feature_type(state: &AppState, kvp: &Kvp) -> Response {
         bbox: None,
         limit: Some(1),
     };
-    let samples = per_layer(state, &names, &one_feature, first_of).await;
+    let samples = match per_layer(state, &names, &one_feature, first_of).await {
+        Ok(samples) => samples,
+        Err(e) => return upstream_exception(e),
+    };
     let schemas: Vec<FeatureTypeSchema> = selected
         .iter()
         .zip(&samples)
@@ -420,7 +488,7 @@ async fn get_feature(state: &AppState, kvp: &Kvp) -> Response {
             .iter()
             .any(|allowed| allowed.eq_ignore_ascii_case(format))
     {
-        return wfs_exception(
+        return ows_exception(
             StatusCode::BAD_REQUEST,
             "InvalidParameterValue",
             "outputFormat",
@@ -430,7 +498,7 @@ async fn get_feature(state: &AppState, kvp: &Kvp) -> Response {
     if let Some(srs_name) = kvp.first(&["srsname", "srs_name"])
         && !crs_matches(EPSG_4326, srs_name)
     {
-        return wfs_exception(
+        return ows_exception(
             StatusCode::BAD_REQUEST,
             "InvalidParameterValue",
             "srsName",
@@ -451,7 +519,7 @@ async fn get_feature(state: &AppState, kvp: &Kvp) -> Response {
     let query = match kvp.get("bbox").map(parse_wfs_bbox).transpose() {
         Ok(bbox) => FeatureQuery { bbox, limit: None },
         Err(e) => {
-            return wfs_exception(StatusCode::BAD_REQUEST, "InvalidParameterValue", "bbox", e);
+            return ows_exception(StatusCode::BAD_REQUEST, "InvalidParameterValue", "bbox", e);
         }
     };
 
@@ -487,21 +555,29 @@ pub async fn wmts(
     let kvp = Kvp::new(raw);
     match kvp.get("request").unwrap_or("GetCapabilities") {
         "GetCapabilities" => {
-            let config = config_with_layers(&state).await;
+            let config = match config_with_layers(&state).await {
+                Ok(config) => config,
+                Err(e) => return upstream_exception(e),
+            };
             xml_response(wmts_capabilities_xml(&config.layers, &state.base_url))
         }
         "GetTile" => {
             let layer = kvp.get("layer").unwrap_or("");
-            let matrix = kvp.first(&["tilematrix", "tile_matrix"]).unwrap_or("0");
-            let row = kvp
-                .first(&["tilerow", "tile_row"])
-                .and_then(|s| s.parse().ok());
-            let col = kvp
-                .first(&["tilecol", "tile_col"])
-                .and_then(|s| s.parse().ok());
-            match (row, col) {
-                (Some(row), Some(col)) => render_tile(&state, layer, matrix, row, col).await,
-                _ => bad_request("GetTile requires TILEROW and TILECOL"),
+            let number = |keys: &[&str]| kvp.first(keys).and_then(|s| s.parse::<u32>().ok());
+            match (
+                kvp.first(&["tilematrix", "tile_matrix"]),
+                number(&["tilerow", "tile_row"]),
+                number(&["tilecol", "tile_col"]),
+            ) {
+                (Some(matrix), Some(row), Some(col)) => {
+                    render_tile(&state, layer, matrix, row, col).await
+                }
+                _ => ows_exception(
+                    StatusCode::BAD_REQUEST,
+                    "MissingParameterValue",
+                    "request",
+                    "GetTile requires TILEMATRIX and whole numbers in TILEROW and TILECOL",
+                ),
             }
         }
         other => bad_request(format!("Unsupported WMTS request: {other}")),
@@ -531,19 +607,27 @@ async fn render_tile(state: &AppState, layer: &str, matrix: &str, row: u32, col:
         "image/png",
     ) {
         Ok(t) => t,
-        Err(e) => return bad_request(e),
+        Err(e) => {
+            return ows_exception(
+                StatusCode::BAD_REQUEST,
+                "InvalidParameterValue",
+                "request",
+                e,
+            );
+        }
     };
     let (min_x, min_y, max_x, max_y) = tile.tile_bounds();
     let request = WmsGetMapRequest {
         layers: layer.to_string(),
         styles: String::new(),
-        crs: "EPSG:3857".to_string(),
+        crs: EPSG_3857.to_string(),
         bbox: format!("{min_x},{min_y},{max_x},{max_y}"),
         width: 256,
         height: 256,
         format: "image/png".to_string(),
+        background: TRANSPARENT_BACKGROUND,
     };
-    let style = resolve_style(None, layer);
+    let style = Style::default();
     let area = drawn_area(
         [min_x, min_y, max_x, max_y],
         Crs::WebMercator,
@@ -792,10 +876,7 @@ fn collection_info(collection: &Collection, base_url: &str) -> CollectionInfo {
         title: collection.title.clone(),
         description: format!("Ptolemy dataset {}", collection.id),
         item_type: "feature".to_string(),
-        crs: vec![
-            "http://www.opengis.net/def/crs/OGC/1.3/CRS84".to_string(),
-            "http://www.opengis.net/def/crs/EPSG/0/3857".to_string(),
-        ],
+        crs: vec!["http://www.opengis.net/def/crs/OGC/1.3/CRS84".to_string()],
         links: vec![
             link(
                 self_href.clone(),
@@ -899,15 +980,15 @@ pub async fn items(
         .get("offset")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
-    let bbox_filter = kvp
-        .get("bbox")
-        .and_then(BboxFilter::parse)
-        .map(|f| norm_bbox([f.min_x, f.min_y, f.max_x, f.max_y]));
-
-    let query = FeatureQuery {
-        bbox: bbox_filter,
-        limit: None,
+    let bbox = match kvp.get("bbox") {
+        Some(value) => match BboxFilter::parse(value) {
+            Some(f) => Some(norm_bbox([f.min_x, f.min_y, f.max_x, f.max_y])),
+            None => return bad_request(format!("bbox must be four numbers, got {value}")),
+        },
+        None => None,
     };
+
+    let query = FeatureQuery { bbox, limit: None };
     let features = match state.source.features(&id, &query).await {
         Ok(f) => f,
         Err(e) => return source_error(e),
@@ -986,17 +1067,6 @@ pub async fn collection_tile(
     Path((id, tile_matrix, tile_row, tile_col)): Path<(String, u32, u32, u32)>,
 ) -> Response {
     metrics_counter("fenestra_vector_tile_requests");
-    if tile_matrix > MAX_TILE_MATRIX {
-        return bad_request(format!(
-            "tileMatrix {tile_matrix} is above {MAX_TILE_MATRIX}"
-        ));
-    }
-    let matrix_width = 2u32.pow(tile_matrix);
-    if tile_row >= matrix_width || tile_col >= matrix_width {
-        return bad_request(format!(
-            "tileRow and tileCol must be below {matrix_width} at tileMatrix {tile_matrix}"
-        ));
-    }
     let tile = match WmtsGetTileRequest::parse(
         &id,
         "default",
@@ -1022,7 +1092,7 @@ pub async fn collection_tile(
         features: features
             .iter()
             .map(|feature| project_feature(feature, Crs::WebMercator))
-            .filter_map(|feature| mvt_feature(&feature))
+            .flat_map(|feature| mvt_features(&feature))
             .collect(),
     };
     (

@@ -23,6 +23,23 @@ All notable changes to this project will be documented in this file.
   that follows the standard got a blank image. The WFS `BBOX` is read in the CRS
   it names, which was ignored. A WMS or WFS CRS other than 4326, CRS84 or 3857
   answers 400, and so does a WFS `BBOX` that is not four numbers.
+- 2026-12-17: styled maps leave polygon holes empty, apply `fill-opacity` and
+  `stroke-opacity`, and draw no fill or outline the SLD does not have. Holes
+  were filled, opacity was ignored, and a fill-only polygon had a black outline.
+- 2026-12-17: every SLD rule that matches a feature is drawn, so a style with
+  one rule for the fill and one for the label shows both. Scale limits work in
+  EPSG:4326, where `MinScaleDenominator` rules never drew. `R&amp;D` in a filter
+  matches `R&D`, and rules inside XML comments are skipped.
+- 2026-12-17: an `SLD_BODY` that cannot be read, an items `bbox` that is not
+  four numbers, and a `TILEMATRIX`, `TILEROW` or `TILECOL` outside the grid
+  answer 400. They were ignored, and a bad `TILEMATRIX` gave the whole world
+  tile. Capabilities answer 502 when Ptolemy cannot be read, in place of a list
+  of empty layers.
+- 2026-12-17: WMTS tiles and WMS maps with `TRANSPARENT=TRUE` no longer hide the
+  map under them with white. `BGCOLOR` is read. WFS and OGC API collections no
+  longer list EPSG:3857, which neither could return.
+- 2026-12-17: one feature with elevations, a GeometryCollection or an empty
+  point no longer makes every request for its layer answer 502.
 
 ### Changed
 

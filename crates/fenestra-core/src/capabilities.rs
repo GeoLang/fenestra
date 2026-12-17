@@ -1,5 +1,5 @@
 use crate::config::{LayerConfig, ServiceConfig};
-use crate::crs::{EPSG_3857, EPSG_3857_URN, EPSG_4326, EPSG_4326_URN, bbox_to_web_mercator};
+use crate::crs::{EPSG_3857, EPSG_4326, EPSG_4326_URN, bbox_to_web_mercator};
 use crate::wfs::{
     DESCRIBE_FEATURE_TYPE_FORMAT, GEOJSON_OUTPUT_FORMAT, WFS_NAMESPACE, WFS_SCHEMA_LOCATION,
 };
@@ -251,7 +251,6 @@ pub fn wfs_capabilities_xml(config: &ServiceConfig, base_url: &str) -> String {
         xml.push_str(&format!("      <Name>{}</Name>\n", escape(&layer.name)));
         xml.push_str(&format!("      <Title>{}</Title>\n", escape(&layer.title)));
         xml.push_str(&format!("      <DefaultCRS>{EPSG_4326_URN}</DefaultCRS>\n"));
-        xml.push_str(&format!("      <OtherCRS>{EPSG_3857_URN}</OtherCRS>\n"));
         xml.push_str("      <ows:WGS84BoundingBox>\n");
         xml.push_str(&format!(
             "        <ows:LowerCorner>{min_x} {min_y}</ows:LowerCorner>\n"

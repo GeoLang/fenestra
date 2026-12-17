@@ -7,6 +7,7 @@
 //! The GPU backend is preferred when available (10-100x faster for complex scenes).
 //! Falls back to CPU when no GPU is present or for headless CI/server environments.
 
+use crate::crs::{EPSG_4326, METERS_PER_DEGREE};
 use crate::ogcapi::{Feature, Geometry};
 use crate::sld::{ComparisonOp, Fill, Filter, Rule, Stroke, Style, Symbolizer, TextSymbolizer};
 use crate::wms::WmsGetMapRequest;
@@ -54,20 +55,25 @@ const DEFAULT_POINT_SIZE: f64 = 8.0;
 const DEFAULT_STROKE_WIDTH: f64 = 1.0;
 
 pub fn symbol_overhang_pixels(style: &Style) -> f64 {
-    if style.rules.is_empty() {
+    if style.feature_type_styles.is_empty() {
         return f64::from(UNSTYLED_POINT_SIZE) / 2.0;
     }
+    let stroke_width = |stroke: &Stroke| stroke.width.unwrap_or(DEFAULT_STROKE_WIDTH);
     style
-        .rules
-        .iter()
+        .rules()
         .flat_map(|rule| &rule.symbolizers)
         .map(|symbolizer| match symbolizer {
-            Symbolizer::Point(point) => point.graphic.size.unwrap_or(DEFAULT_POINT_SIZE) / 2.0,
-            Symbolizer::Line(line) => line.stroke.width.unwrap_or(DEFAULT_STROKE_WIDTH) / 2.0,
-            Symbolizer::Polygon(polygon) => {
-                let stroke_width = polygon.stroke.as_ref().and_then(|stroke| stroke.width);
-                stroke_width.unwrap_or(DEFAULT_STROKE_WIDTH) / 2.0
+            Symbolizer::Point(point) => {
+                let outline = point
+                    .graphic
+                    .mark
+                    .as_ref()
+                    .and_then(|mark| mark.stroke.as_ref());
+                let size = point.graphic.size.unwrap_or(DEFAULT_POINT_SIZE);
+                (size + outline.map_or(0.0, stroke_width)) / 2.0
             }
+            Symbolizer::Line(line) => stroke_width(&line.stroke) / 2.0,
+            Symbolizer::Polygon(polygon) => polygon.stroke.as_ref().map_or(0.0, stroke_width) / 2.0,
             Symbolizer::Text(_) => 0.0,
         })
         .fold(0.0, f64::max)
@@ -100,8 +106,13 @@ pub fn render_map_with_backend(
     }
 }
 
-fn scale_denominator(bbox: &[f64; 4], width: u32) -> f64 {
-    let map_width = (bbox[2] - bbox[0]).abs();
+fn scale_denominator(bbox: &[f64; 4], width: u32, crs: &str) -> f64 {
+    let meters_per_unit = if crs == EPSG_4326 {
+        METERS_PER_DEGREE
+    } else {
+        1.0
+    };
+    let map_width = (bbox[2] - bbox[0]).abs() * meters_per_unit;
     map_width / (width as f64 * 0.000_28)
 }
 
@@ -171,31 +182,21 @@ fn feature_matches_filter(feature: &Feature, filter: &Filter, already_matched: b
     }
 }
 
-fn matching_rule<'a>(feature: &Feature, rules: &'a [Rule], denom: f64) -> Option<&'a Rule> {
-    matching_rule_index(feature, rules, denom).map(|i| &rules[i])
-}
-
-fn matching_rule_index(feature: &Feature, rules: &[Rule], denom: f64) -> Option<usize> {
-    let mut else_idx = None;
-    for (i, rule) in rules.iter().enumerate() {
-        if !rule_applies_at_scale(rule, denom) {
-            continue;
-        }
-        match rule.filter.as_ref() {
-            Some(Filter::Else) => {
-                if else_idx.is_none() && feature_matches_filter(feature, &Filter::Else, false) {
-                    else_idx = Some(i);
-                }
-            }
-            Some(filter) => {
-                if feature_matches_filter(feature, filter, false) {
-                    return Some(i);
-                }
-            }
-            None => return Some(i),
-        }
+fn matching_rule_indices(feature: &Feature, rules: &[Rule], denom: f64) -> Vec<usize> {
+    let mut matched = Vec::new();
+    for is_else in [false, true] {
+        let already_matched = !matched.is_empty();
+        let applies = |rule: &Rule| {
+            matches!(rule.filter, Some(Filter::Else)) == is_else
+                && rule_applies_at_scale(rule, denom)
+                && rule
+                    .filter
+                    .as_ref()
+                    .is_none_or(|filter| feature_matches_filter(feature, filter, already_matched))
+        };
+        matched.extend((0..rules.len()).filter(|index| applies(&rules[*index])));
     }
-    else_idx
+    matched
 }
 
 // ─── CPU Backend (tiny-skia) ─────────────────────────────────────────────────
@@ -238,16 +239,26 @@ mod cpu {
         let mut pixmap = tiny_skia::Pixmap::new(width, height)
             .unwrap_or_else(|| tiny_skia::Pixmap::new(1, 1).unwrap());
 
-        pixmap.fill(tiny_skia::Color::WHITE);
+        let [red, green, blue, alpha] = request.background;
+        pixmap.fill(tiny_skia::Color::from_rgba8(red, green, blue, alpha));
 
         let transform = MapTransform::new(width, height, &bbox);
-        let denom = scale_denominator(&bbox, width);
+        let denom = scale_denominator(&bbox, width, &request.crs);
 
         for layer in layers {
             render_layer(&mut pixmap, layer, &transform, denom);
         }
 
-        encode_png(pixmap.width(), pixmap.height(), pixmap.data())
+        // png stores straight alpha and tiny-skia premultiplied
+        let rgba: Vec<u8> = pixmap
+            .pixels()
+            .iter()
+            .flat_map(|pixel| {
+                let color = pixel.demultiply();
+                [color.red(), color.green(), color.blue(), color.alpha()]
+            })
+            .collect();
+        encode_png(pixmap.width(), pixmap.height(), &rgba)
     }
 
     fn render_layer(
@@ -256,7 +267,7 @@ mod cpu {
         transform: &MapTransform,
         denom: f64,
     ) {
-        if layer.style.rules.is_empty() {
+        if layer.style.feature_type_styles.is_empty() {
             let default_fill = tiny_skia::Color::from_rgba8(100, 149, 237, 128);
             let default_stroke = tiny_skia::Color::from_rgba8(0, 0, 0, 255);
             for feature in &layer.features {
@@ -267,15 +278,17 @@ mod cpu {
             return;
         }
 
-        for feature in &layer.features {
-            let Some(geom) = &feature.geometry else {
-                continue;
-            };
-            let Some(rule) = matching_rule(feature, &layer.style.rules, denom) else {
-                continue;
-            };
-            for symbolizer in &rule.symbolizers {
-                render_feature(pixmap, feature, geom, symbolizer, transform);
+        for rules in &layer.style.feature_type_styles {
+            for feature in &layer.features {
+                let Some(geom) = &feature.geometry else {
+                    continue;
+                };
+                let symbolizers = matching_rule_indices(feature, rules, denom)
+                    .into_iter()
+                    .flat_map(|index| &rules[index].symbolizers);
+                for symbolizer in symbolizers {
+                    render_feature(pixmap, feature, geom, symbolizer, transform);
+                }
             }
         }
     }
@@ -290,38 +303,22 @@ mod cpu {
         match symbolizer {
             Symbolizer::Point(ps) => {
                 let size = ps.graphic.size.unwrap_or(DEFAULT_POINT_SIZE) as f32;
-                let color = ps
-                    .graphic
-                    .mark
-                    .as_ref()
-                    .and_then(|m| m.fill.as_ref())
-                    .and_then(|f| f.color.as_deref())
-                    .map(parse_color)
-                    .unwrap_or(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
-                render_points(pixmap, geom, transform, size, color);
+                let (fill, outline) = match &ps.graphic.mark {
+                    Some(mark) if mark.fill.is_some() || mark.stroke.is_some() => (
+                        mark.fill.as_ref().map(fill_color),
+                        mark.stroke.as_ref().map(outline),
+                    ),
+                    _ => (Some(tiny_skia::Color::from_rgba8(255, 0, 0, 255)), None),
+                };
+                render_points(pixmap, geom, transform, size, fill, outline);
             }
             Symbolizer::Line(ls) => {
-                let color = stroke_color(&ls.stroke);
-                let width = ls.stroke.width.unwrap_or(DEFAULT_STROKE_WIDTH) as f32;
-                render_lines(pixmap, geom, transform, color, width);
+                render_lines(pixmap, geom, transform, outline(&ls.stroke));
             }
             Symbolizer::Polygon(ps) => {
-                let fill = ps
-                    .fill
-                    .as_ref()
-                    .map(fill_color)
-                    .unwrap_or(tiny_skia::Color::from_rgba8(200, 200, 200, 128));
-                let stroke = ps
-                    .stroke
-                    .as_ref()
-                    .map(stroke_color)
-                    .unwrap_or(tiny_skia::Color::BLACK);
-                let width = ps
-                    .stroke
-                    .as_ref()
-                    .and_then(|s| s.width)
-                    .unwrap_or(DEFAULT_STROKE_WIDTH) as f32;
-                render_polygons(pixmap, geom, transform, fill, stroke, width);
+                let fill = ps.fill.as_ref().map(fill_color);
+                let outline = ps.stroke.as_ref().map(outline);
+                render_polygons(pixmap, geom, transform, fill, outline);
             }
             Symbolizer::Text(ts) => {
                 render_text(pixmap, feature, geom, ts, transform);
@@ -372,6 +369,7 @@ mod cpu {
             Geometry::MultiPolygon { coordinates } => coordinates
                 .first()
                 .and_then(|poly| poly.first().and_then(|ring| mean_coord(ring))),
+            Geometry::GeometryCollection { geometries } => geometries.iter().find_map(label_anchor),
         }
     }
 
@@ -476,16 +474,77 @@ mod cpu {
         fill: tiny_skia::Color,
         stroke: tiny_skia::Color,
     ) {
+        let outline = |width| Outline {
+            color: stroke,
+            width,
+        };
+        render_points(
+            pixmap,
+            geom,
+            transform,
+            UNSTYLED_POINT_SIZE,
+            Some(fill),
+            None,
+        );
+        render_lines(pixmap, geom, transform, outline(1.5));
+        render_polygons(pixmap, geom, transform, Some(fill), Some(outline(1.0)));
+    }
+
+    #[derive(Clone, Copy)]
+    struct Outline {
+        color: tiny_skia::Color,
+        width: f32,
+    }
+
+    fn paint_path(
+        pixmap: &mut tiny_skia::Pixmap,
+        path: &tiny_skia::Path,
+        fill: Option<tiny_skia::Color>,
+        outline: Option<Outline>,
+    ) {
+        let mut paint = tiny_skia::Paint {
+            anti_alias: true,
+            ..Default::default()
+        };
+        let identity = tiny_skia::Transform::identity();
+        if let Some(fill) = fill {
+            paint.set_color(fill);
+            pixmap.fill_path(path, &paint, tiny_skia::FillRule::EvenOdd, identity, None);
+        }
+        // tiny-skia draws a zero width stroke as a hairline
+        if let Some(outline) = outline.filter(|outline| outline.width > 0.0) {
+            paint.set_color(outline.color);
+            let stroke = tiny_skia::Stroke {
+                width: outline.width,
+                ..Default::default()
+            };
+            pixmap.stroke_path(path, &paint, &stroke, identity, None);
+        }
+    }
+
+    fn add_line(
+        builder: &mut tiny_skia::PathBuilder,
+        coordinates: &[[f64; 2]],
+        transform: &MapTransform,
+    ) {
+        for (index, [x, y]) in coordinates.iter().enumerate() {
+            let (px, py) = transform.world_to_pixel(*x, *y);
+            if index == 0 {
+                builder.move_to(px, py);
+            } else {
+                builder.line_to(px, py);
+            }
+        }
+    }
+
+    fn points(geom: &Geometry) -> Vec<[f64; 2]> {
         match geom {
-            Geometry::Point { .. } | Geometry::MultiPoint { .. } => {
-                render_points(pixmap, geom, transform, UNSTYLED_POINT_SIZE, fill);
+            Geometry::Point { coordinates } => vec![*coordinates],
+            Geometry::MultiPoint { coordinates } => coordinates.clone(),
+            Geometry::GeometryCollection { geometries } => {
+                geometries.iter().flat_map(points).collect()
             }
-            Geometry::LineString { .. } | Geometry::MultiLineString { .. } => {
-                render_lines(pixmap, geom, transform, stroke, 1.5);
-            }
-            Geometry::Polygon { .. } | Geometry::MultiPolygon { .. } => {
-                render_polygons(pixmap, geom, transform, fill, stroke, 1.0);
-            }
+            _ => Vec::new(),
         }
     }
 
@@ -494,31 +553,27 @@ mod cpu {
         geom: &Geometry,
         transform: &MapTransform,
         size: f32,
-        color: tiny_skia::Color,
+        fill: Option<tiny_skia::Color>,
+        outline: Option<Outline>,
     ) {
-        let coords = match geom {
-            Geometry::Point { coordinates } => vec![*coordinates],
-            Geometry::MultiPoint { coordinates } => coordinates.clone(),
-            _ => return,
-        };
-        let mut paint = tiny_skia::Paint::default();
-        paint.set_color(color);
-        paint.anti_alias = true;
-        for [x, y] in coords {
+        for [x, y] in points(geom) {
             let (px, py) = transform.world_to_pixel(x, y);
-            if let Some(path) = {
-                let mut pb = tiny_skia::PathBuilder::new();
-                pb.push_circle(px, py, size / 2.0);
-                pb.finish()
-            } {
-                pixmap.fill_path(
-                    &path,
-                    &paint,
-                    tiny_skia::FillRule::Winding,
-                    tiny_skia::Transform::identity(),
-                    None,
-                );
+            let mut builder = tiny_skia::PathBuilder::new();
+            builder.push_circle(px, py, size / 2.0);
+            if let Some(path) = builder.finish() {
+                paint_path(pixmap, &path, fill, outline);
             }
+        }
+    }
+
+    fn lines(geom: &Geometry) -> Vec<&Vec<[f64; 2]>> {
+        match geom {
+            Geometry::LineString { coordinates } => vec![coordinates],
+            Geometry::MultiLineString { coordinates } => coordinates.iter().collect(),
+            Geometry::GeometryCollection { geometries } => {
+                geometries.iter().flat_map(lines).collect()
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -526,41 +581,28 @@ mod cpu {
         pixmap: &mut tiny_skia::Pixmap,
         geom: &Geometry,
         transform: &MapTransform,
-        color: tiny_skia::Color,
-        width: f32,
+        outline: Outline,
     ) {
-        let rings: Vec<&Vec<[f64; 2]>> = match geom {
-            Geometry::LineString { coordinates } => vec![coordinates],
-            Geometry::MultiLineString { coordinates } => coordinates.iter().collect(),
-            _ => return,
-        };
-        let mut paint = tiny_skia::Paint::default();
-        paint.set_color(color);
-        paint.anti_alias = true;
-        let stroke = tiny_skia::Stroke {
-            width,
-            ..Default::default()
-        };
-        for ring in rings {
-            if ring.len() < 2 {
+        for line in lines(geom) {
+            if line.len() < 2 {
                 continue;
             }
-            let mut pb = tiny_skia::PathBuilder::new();
-            let (px, py) = transform.world_to_pixel(ring[0][0], ring[0][1]);
-            pb.move_to(px, py);
-            for coord in &ring[1..] {
-                let (px, py) = transform.world_to_pixel(coord[0], coord[1]);
-                pb.line_to(px, py);
+            let mut builder = tiny_skia::PathBuilder::new();
+            add_line(&mut builder, line, transform);
+            if let Some(path) = builder.finish() {
+                paint_path(pixmap, &path, None, Some(outline));
             }
-            if let Some(path) = pb.finish() {
-                pixmap.stroke_path(
-                    &path,
-                    &paint,
-                    &stroke,
-                    tiny_skia::Transform::identity(),
-                    None,
-                );
+        }
+    }
+
+    fn polygons(geom: &Geometry) -> Vec<&Vec<Vec<[f64; 2]>>> {
+        match geom {
+            Geometry::Polygon { coordinates } => vec![coordinates],
+            Geometry::MultiPolygon { coordinates } => coordinates.iter().collect(),
+            Geometry::GeometryCollection { geometries } => {
+                geometries.iter().flat_map(polygons).collect()
             }
+            _ => Vec::new(),
         }
     }
 
@@ -568,65 +610,44 @@ mod cpu {
         pixmap: &mut tiny_skia::Pixmap,
         geom: &Geometry,
         transform: &MapTransform,
-        fill: tiny_skia::Color,
-        stroke_col: tiny_skia::Color,
-        stroke_width: f32,
+        fill: Option<tiny_skia::Color>,
+        outline: Option<Outline>,
     ) {
-        let rings: Vec<&Vec<Vec<[f64; 2]>>> = match geom {
-            Geometry::Polygon { coordinates } => vec![coordinates],
-            Geometry::MultiPolygon { coordinates } => coordinates.iter().collect(),
-            _ => return,
-        };
-        for polygon_rings in rings {
-            if polygon_rings.is_empty() || polygon_rings[0].len() < 3 {
+        for rings in polygons(geom) {
+            if rings.first().is_none_or(|exterior| exterior.len() < 3) {
                 continue;
             }
-            let exterior = &polygon_rings[0];
-            let mut pb = tiny_skia::PathBuilder::new();
-            let (px, py) = transform.world_to_pixel(exterior[0][0], exterior[0][1]);
-            pb.move_to(px, py);
-            for coord in &exterior[1..] {
-                let (px, py) = transform.world_to_pixel(coord[0], coord[1]);
-                pb.line_to(px, py);
+            let mut builder = tiny_skia::PathBuilder::new();
+            for ring in rings {
+                add_line(&mut builder, ring, transform);
+                builder.close();
             }
-            pb.close();
-            if let Some(path) = pb.finish() {
-                let mut paint = tiny_skia::Paint {
-                    anti_alias: true,
-                    ..Default::default()
-                };
-                paint.set_color(fill);
-                pixmap.fill_path(
-                    &path,
-                    &paint,
-                    tiny_skia::FillRule::EvenOdd,
-                    tiny_skia::Transform::identity(),
-                    None,
-                );
-                if stroke_width > 0.0 {
-                    paint.set_color(stroke_col);
-                    let s = tiny_skia::Stroke {
-                        width: stroke_width,
-                        ..Default::default()
-                    };
-                    pixmap.stroke_path(&path, &paint, &s, tiny_skia::Transform::identity(), None);
-                }
+            if let Some(path) = builder.finish() {
+                paint_path(pixmap, &path, fill, outline);
             }
         }
     }
 
-    fn fill_color(f: &Fill) -> tiny_skia::Color {
-        f.color
-            .as_deref()
-            .map(parse_color)
-            .unwrap_or(tiny_skia::Color::from_rgba8(200, 200, 200, 128))
+    fn color_with_opacity(
+        color: Option<&str>,
+        opacity: Option<f64>,
+        default: tiny_skia::Color,
+    ) -> tiny_skia::Color {
+        let mut color = color.map_or(default, parse_color);
+        color.apply_opacity(opacity.unwrap_or(1.0) as f32);
+        color
     }
 
-    fn stroke_color(s: &Stroke) -> tiny_skia::Color {
-        s.color
-            .as_deref()
-            .map(parse_color)
-            .unwrap_or(tiny_skia::Color::BLACK)
+    fn fill_color(f: &Fill) -> tiny_skia::Color {
+        let default = tiny_skia::Color::from_rgba8(200, 200, 200, 128);
+        color_with_opacity(f.color.as_deref(), f.opacity, default)
+    }
+
+    fn outline(s: &Stroke) -> Outline {
+        Outline {
+            color: color_with_opacity(s.color.as_deref(), s.opacity, tiny_skia::Color::BLACK),
+            width: s.width.unwrap_or(DEFAULT_STROKE_WIDTH) as f32,
+        }
     }
 
     pub(super) fn parse_color(hex: &str) -> tiny_skia::Color {
@@ -688,7 +709,7 @@ mod gpu {
             max_x: bbox_arr[2],
             max_y: bbox_arr[3],
         };
-        let scale_denom = scale_denominator(&bbox_arr, request.width);
+        let scale_denom = scale_denominator(&bbox_arr, request.width, &request.crs);
 
         let builder = SceneBuilder::new(request.width, request.height, bbox)
             .with_font(LABEL_FONT.to_vec())
@@ -698,8 +719,9 @@ mod gpu {
             paint_gpu_layer(&builder, &mut scene, layer, scale_denom);
         }
 
+        let [red, green, blue, alpha] = request.background;
         let params = vello::RenderParams {
-            base_color: vello::peniko::Color::WHITE,
+            base_color: vello::peniko::Color::from_rgba8(red, green, blue, alpha),
             width: request.width,
             height: request.height,
             antialiasing_method: vello::AaConfig::Msaa16,
@@ -819,7 +841,7 @@ mod gpu {
         layer: &RenderLayer,
         scale_denom: f64,
     ) {
-        if layer.style.rules.is_empty() {
+        if layer.style.feature_type_styles.is_empty() {
             use jung_style::Color;
             let jung_layer = make_layer(
                 Some(Color::rgba(100, 149, 237, 128)),
@@ -833,13 +855,25 @@ mod gpu {
             return;
         }
 
-        let mut buckets: Vec<Vec<&Feature>> = vec![Vec::new(); layer.style.rules.len()];
-        for feature in &layer.features {
-            if let Some(i) = matching_rule_index(feature, &layer.style.rules, scale_denom) {
-                buckets[i].push(feature);
+        for rules in &layer.style.feature_type_styles {
+            paint_gpu_rules(builder, scene, rules, &layer.features, scale_denom);
+        }
+    }
+
+    fn paint_gpu_rules(
+        builder: &jung_vello::SceneBuilder,
+        scene: &mut vello::Scene,
+        rules: &[Rule],
+        features: &[Feature],
+        scale_denom: f64,
+    ) {
+        let mut buckets: Vec<Vec<&Feature>> = vec![Vec::new(); rules.len()];
+        for feature in features {
+            for index in matching_rule_indices(feature, rules, scale_denom) {
+                buckets[index].push(feature);
             }
         }
-        for (rule, feats) in layer.style.rules.iter().zip(buckets) {
+        for (rule, feats) in rules.iter().zip(buckets) {
             if feats.is_empty() {
                 continue;
             }
@@ -856,78 +890,66 @@ mod gpu {
     fn convert_features<'a>(
         features: impl IntoIterator<Item = &'a Feature>,
     ) -> Vec<jung_core::geometry::Feature> {
-        use jung_core::geometry::{Geometry as JungGeom, Point, PolygonGeom};
-
         features
             .into_iter()
-            .filter_map(|f| {
-                let geom = f.geometry.as_ref()?;
-                let jung_geom = match geom {
-                    Geometry::Point { coordinates } => JungGeom::Point(Point {
-                        x: coordinates[0],
-                        y: coordinates[1],
-                    }),
-                    Geometry::MultiPoint { coordinates } => JungGeom::MultiPoint(
-                        coordinates
-                            .iter()
-                            .map(|c| Point { x: c[0], y: c[1] })
-                            .collect(),
-                    ),
-                    Geometry::LineString { coordinates } => JungGeom::LineString(
-                        coordinates
-                            .iter()
-                            .map(|c| Point { x: c[0], y: c[1] })
-                            .collect(),
-                    ),
-                    Geometry::MultiLineString { coordinates } => JungGeom::MultiLineString(
-                        coordinates
-                            .iter()
-                            .map(|ring| ring.iter().map(|c| Point { x: c[0], y: c[1] }).collect())
-                            .collect(),
-                    ),
-                    Geometry::Polygon { coordinates } => {
-                        let exterior = coordinates
-                            .first()
-                            .map(|ring| ring.iter().map(|c| Point { x: c[0], y: c[1] }).collect())
-                            .unwrap_or_default();
-                        let holes: Vec<Vec<Point>> = coordinates
-                            .iter()
-                            .skip(1)
-                            .map(|ring| ring.iter().map(|c| Point { x: c[0], y: c[1] }).collect())
-                            .collect();
-                        JungGeom::Polygon { exterior, holes }
-                    }
-                    Geometry::MultiPolygon { coordinates } => {
-                        let polys = coordinates
-                            .iter()
-                            .map(|polygon_rings| {
-                                let exterior = polygon_rings
-                                    .first()
-                                    .map(|ring| {
-                                        ring.iter().map(|c| Point { x: c[0], y: c[1] }).collect()
-                                    })
-                                    .unwrap_or_default();
-                                let holes: Vec<Vec<Point>> = polygon_rings
-                                    .iter()
-                                    .skip(1)
-                                    .map(|ring| {
-                                        ring.iter().map(|c| Point { x: c[0], y: c[1] }).collect()
-                                    })
-                                    .collect();
-                                PolygonGeom { exterior, holes }
-                            })
-                            .collect();
-                        JungGeom::MultiPolygon(polys)
-                    }
-                };
-                // Convert serde_json properties to jung PropertyValue
+            .flat_map(|f| {
                 let properties = convert_properties(&f.properties);
-                Some(jung_core::geometry::Feature {
-                    geometry: jung_geom,
-                    properties,
-                })
+                f.geometry
+                    .iter()
+                    .flat_map(jung_geometries)
+                    .map(|geometry| jung_core::geometry::Feature {
+                        geometry,
+                        properties: properties.clone(),
+                    })
+                    .collect::<Vec<_>>()
             })
             .collect()
+    }
+
+    fn jung_points(coordinates: &[[f64; 2]]) -> Vec<jung_core::geometry::Point> {
+        coordinates
+            .iter()
+            .map(|[x, y]| jung_core::geometry::Point { x: *x, y: *y })
+            .collect()
+    }
+
+    fn jung_polygon(rings: &[Vec<[f64; 2]>]) -> Option<jung_core::geometry::PolygonGeom> {
+        let (exterior, holes) = rings.split_first()?;
+        Some(jung_core::geometry::PolygonGeom {
+            exterior: jung_points(exterior),
+            holes: holes.iter().map(|ring| jung_points(ring)).collect(),
+        })
+    }
+
+    fn jung_geometries(geom: &Geometry) -> Vec<jung_core::geometry::Geometry> {
+        use jung_core::geometry::Geometry as JungGeom;
+
+        match geom {
+            Geometry::Point { coordinates } => {
+                vec![JungGeom::MultiPoint(jung_points(&[*coordinates]))]
+            }
+            Geometry::MultiPoint { coordinates } => {
+                vec![JungGeom::MultiPoint(jung_points(coordinates))]
+            }
+            Geometry::LineString { coordinates } => {
+                vec![JungGeom::LineString(jung_points(coordinates))]
+            }
+            Geometry::MultiLineString { coordinates } => {
+                let lines = coordinates.iter().map(|line| jung_points(line));
+                vec![JungGeom::MultiLineString(lines.collect())]
+            }
+            Geometry::Polygon { coordinates } => {
+                let polygon = jung_polygon(coordinates);
+                vec![JungGeom::MultiPolygon(polygon.into_iter().collect())]
+            }
+            Geometry::MultiPolygon { coordinates } => {
+                let polygons = coordinates.iter().filter_map(|rings| jung_polygon(rings));
+                vec![JungGeom::MultiPolygon(polygons.collect())]
+            }
+            Geometry::GeometryCollection { geometries } => {
+                geometries.iter().flat_map(jung_geometries).collect()
+            }
+        }
     }
 
     /// Convert serde_json::Value properties to jung PropertyValue map.
@@ -961,49 +983,33 @@ mod gpu {
         match sym {
             Symbolizer::Point(ps) => {
                 let size = ps.graphic.size.unwrap_or(8.0);
-                let color = ps
-                    .graphic
-                    .mark
-                    .as_ref()
-                    .and_then(|m| m.fill.as_ref())
-                    .and_then(|f| f.color.as_deref())
-                    .map(parse_hex_to_jung_color)
-                    .unwrap_or(Color::rgba(255, 0, 0, 255));
+                let color = match &ps.graphic.mark {
+                    Some(mark) if mark.fill.is_some() || mark.stroke.is_some() => mark
+                        .fill
+                        .as_ref()
+                        .map_or(Color::rgba(0, 0, 0, 0), jung_fill_color),
+                    _ => Color::rgba(255, 0, 0, 255),
+                };
                 make_layer(Some(color), None, None, Some(size as f32 / 2.0))
             }
             Symbolizer::Line(ls) => {
-                let color = ls
-                    .stroke
-                    .color
-                    .as_deref()
-                    .map(parse_hex_to_jung_color)
-                    .unwrap_or(Color::rgba(0, 0, 0, 255));
                 let width = ls.stroke.width.unwrap_or(1.0) as f32;
-                make_layer(None, Some(color), Some(width), None)
+                make_layer(None, Some(jung_stroke_color(&ls.stroke)), Some(width), None)
             }
             Symbolizer::Polygon(ps) => {
-                let fill = ps
-                    .fill
-                    .as_ref()
-                    .and_then(|f| f.color.as_deref())
-                    .map(parse_hex_to_jung_color)
-                    .unwrap_or(Color::rgba(200, 200, 200, 128));
-                let stroke = ps
-                    .stroke
-                    .as_ref()
-                    .and_then(|s| s.color.as_deref())
-                    .map(parse_hex_to_jung_color)
-                    .unwrap_or(Color::rgba(0, 0, 0, 255));
                 let width = ps.stroke.as_ref().and_then(|s| s.width).unwrap_or(1.0) as f32;
-                make_layer(Some(fill), Some(stroke), Some(width), None)
+                make_layer(
+                    ps.fill.as_ref().map(jung_fill_color),
+                    ps.stroke.as_ref().map(jung_stroke_color),
+                    Some(width),
+                    None,
+                )
             }
             Symbolizer::Text(ts) => {
                 let color = ts
                     .fill
                     .as_ref()
-                    .and_then(|f| f.color.as_deref())
-                    .map(parse_hex_to_jung_color)
-                    .unwrap_or(Color::rgba(0, 0, 0, 255));
+                    .map_or(Color::rgba(0, 0, 0, 255), jung_fill_color);
                 let mut layer = make_layer(None, None, None, None);
                 layer.text_field = Some(StyleValue::Literal(format!("{{{}}}", ts.label_property)));
                 layer.font_size = Some(StyleValue::Literal(ts.font_size.unwrap_or(10.0) as f32));
@@ -1029,6 +1035,27 @@ mod gpu {
             point_radius: point_radius.map(StyleValue::Literal),
             ..Default::default()
         }
+    }
+
+    fn jung_color_with_opacity(
+        color: Option<&str>,
+        opacity: Option<f64>,
+        default: jung_style::Color,
+    ) -> jung_style::Color {
+        let mut color = color.map_or(default, parse_hex_to_jung_color);
+        let opacity = opacity.unwrap_or(1.0).clamp(0.0, 1.0);
+        color.a = (f64::from(color.a) * opacity).round() as u8;
+        color
+    }
+
+    fn jung_fill_color(fill: &Fill) -> jung_style::Color {
+        let default = jung_style::Color::rgba(200, 200, 200, 128);
+        jung_color_with_opacity(fill.color.as_deref(), fill.opacity, default)
+    }
+
+    fn jung_stroke_color(stroke: &Stroke) -> jung_style::Color {
+        let default = jung_style::Color::rgba(0, 0, 0, 255);
+        jung_color_with_opacity(stroke.color.as_deref(), stroke.opacity, default)
     }
 
     fn parse_hex_to_jung_color(hex: &str) -> jung_style::Color {
@@ -1057,7 +1084,9 @@ mod gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crs::EPSG_3857;
     use crate::ogcapi::Feature;
+    use crate::wms::{TRANSPARENT_BACKGROUND, WHITE_BACKGROUND};
 
     #[test]
     fn test_render_empty_map() {
@@ -1069,6 +1098,7 @@ mod tests {
             width: 256,
             height: 256,
             format: "image/png".to_string(),
+            background: WHITE_BACKGROUND,
         };
         let png = render_map(&request, &[]);
         assert!(!png.is_empty());
@@ -1085,6 +1115,7 @@ mod tests {
             width: 256,
             height: 256,
             format: "image/png".to_string(),
+            background: WHITE_BACKGROUND,
         };
         let layer = RenderLayer {
             name: "points".to_string(),
@@ -1095,10 +1126,7 @@ mod tests {
                 },
                 serde_json::json!({}),
             )],
-            style: Style {
-                name: None,
-                rules: vec![],
-            },
+            style: Style::default(),
         };
         let png = render_map(&request, &[layer]);
         assert!(png.len() > 100);
@@ -1123,6 +1151,7 @@ mod tests {
             width: 64,
             height: 64,
             format: "image/png".to_string(),
+            background: WHITE_BACKGROUND,
         };
         let png = render_map_with_backend(&request, &[], Backend::Gpu);
         assert!(!png.is_empty());
@@ -1186,6 +1215,7 @@ mod tests {
             width,
             height,
             format: "image/png".to_string(),
+            background: WHITE_BACKGROUND,
         }
     }
 
@@ -1250,15 +1280,15 @@ mod tests {
     }
 
     #[test]
-    fn first_equal_to_rule_claims_feature() {
+    fn equal_to_rules_claim_their_features() {
         let a = typed_feature("1", "A", square(0.0, 0.0, 1.0, 1.0));
         let b = typed_feature("2", "B", square(1.0, 0.0, 2.0, 1.0));
         let rules = vec![
             fill_rule(Some(eq_type("A")), "#FF0000", None),
             fill_rule(Some(eq_type("B")), "#0000FF", None),
         ];
-        assert_eq!(matching_rule_index(&a, &rules, 1.0), Some(0));
-        assert_eq!(matching_rule_index(&b, &rules, 1.0), Some(1));
+        assert_eq!(matching_rule_indices(&a, &rules, 1.0), [0]);
+        assert_eq!(matching_rule_indices(&b, &rules, 1.0), [1]);
     }
 
     #[test]
@@ -1269,17 +1299,17 @@ mod tests {
             fill_rule(Some(eq_type("A")), "#FF0000", None),
             fill_rule(Some(Filter::Else), "#00FF00", None),
         ];
-        assert_eq!(matching_rule_index(&a, &rules, 1.0), Some(0));
-        assert_eq!(matching_rule_index(&b, &rules, 1.0), Some(1));
+        assert_eq!(matching_rule_indices(&a, &rules, 1.0), [0]);
+        assert_eq!(matching_rule_indices(&b, &rules, 1.0), [1]);
     }
 
     #[test]
     fn min_scale_skips_rule() {
         let a = typed_feature("1", "A", square(0.0, 0.0, 1.0, 1.0));
         let rules = vec![fill_rule(Some(eq_type("A")), "#FF0000", Some(10_000.0))];
-        assert_eq!(matching_rule_index(&a, &rules, 139.0), None);
-        assert_eq!(matching_rule_index(&a, &rules, 10_000.0), Some(0));
-        assert_eq!(matching_rule_index(&a, &rules, 9_999.0), None);
+        assert!(matching_rule_indices(&a, &rules, 139.0).is_empty());
+        assert_eq!(matching_rule_indices(&a, &rules, 10_000.0), [0]);
+        assert!(matching_rule_indices(&a, &rules, 9_999.0).is_empty());
     }
 
     #[test]
@@ -1288,13 +1318,13 @@ mod tests {
         let mut rule = fill_rule(Some(eq_type("A")), "#FF0000", None);
         rule.max_scale = Some(500.0);
         let rules = vec![rule];
-        assert_eq!(matching_rule_index(&a, &rules, 499.0), Some(0));
-        assert_eq!(matching_rule_index(&a, &rules, 500.0), None);
+        assert_eq!(matching_rule_indices(&a, &rules, 499.0), [0]);
+        assert!(matching_rule_indices(&a, &rules, 500.0).is_empty());
     }
 
     #[test]
     fn scale_denominator_uses_ogc_pixel_size() {
-        let denom = scale_denominator(&[0.0, 0.0, 256.0 * 0.000_28, 1.0], 256);
+        let denom = scale_denominator(&[0.0, 0.0, 256.0 * 0.000_28, 1.0], 256, EPSG_3857);
         assert!((denom - 1.0).abs() < 1e-9);
     }
 
@@ -1307,13 +1337,10 @@ mod tests {
                 typed_feature("1", "A", square(0.0, 0.0, 10.0, 10.0)),
                 typed_feature("2", "B", square(10.0, 0.0, 20.0, 10.0)),
             ],
-            style: Style {
-                name: Some("by-type".into()),
-                rules: vec![
-                    fill_rule(Some(eq_type("A")), "#FF0000", None),
-                    fill_rule(Some(eq_type("B")), "#0000FF", None),
-                ],
-            },
+            style: style_of(vec![
+                fill_rule(Some(eq_type("A")), "#FF0000", None),
+                fill_rule(Some(eq_type("B")), "#0000FF", None),
+            ]),
         };
         let png = render_map(&request, &[layer]);
         assert_eq!(rgba_at(&png, 50, 50), [255, 0, 0, 255]);
@@ -1329,13 +1356,10 @@ mod tests {
                 typed_feature("1", "A", square(0.0, 0.0, 10.0, 10.0)),
                 typed_feature("2", "B", square(10.0, 0.0, 20.0, 10.0)),
             ],
-            style: Style {
-                name: None,
-                rules: vec![
-                    fill_rule(Some(eq_type("A")), "#FF0000", None),
-                    fill_rule(Some(Filter::Else), "#00FF00", None),
-                ],
-            },
+            style: style_of(vec![
+                fill_rule(Some(eq_type("A")), "#FF0000", None),
+                fill_rule(Some(Filter::Else), "#00FF00", None),
+            ]),
         };
         let png = render_map(&request, &[layer]);
         assert_eq!(rgba_at(&png, 50, 50), [255, 0, 0, 255]);
@@ -1343,20 +1367,40 @@ mod tests {
     }
 
     #[test]
-    fn render_map_skips_rule_below_min_scale() {
+    fn scale_denominator_of_degrees_is_in_meters() {
+        // 10 degrees of the WGS 84 equator over 200 pixels of 0.28 mm
+        let denom = scale_denominator(&[0.0, 0.0, 10.0, 10.0], 200, EPSG_4326);
+        assert!((denom - 19_878_480.498_8).abs() < 0.01, "{denom}");
+    }
+
+    #[test]
+    fn render_map_applies_the_scale_limits_to_degrees() {
         let request = map_request("0,0,10,10", 200, 100);
-        let denom = scale_denominator(&[0.0, 0.0, 10.0, 10.0], 200);
-        assert!(denom < 10_000.0);
-        let layer = RenderLayer {
-            name: "landuse".to_string(),
-            features: vec![typed_feature("1", "A", square(0.0, 0.0, 10.0, 10.0))],
-            style: Style {
-                name: None,
-                rules: vec![fill_rule(Some(eq_type("A")), "#FF0000", Some(10_000.0))],
-            },
-        };
-        let png = render_map(&request, &[layer]);
-        assert_eq!(rgba_at(&png, 100, 50), [255, 255, 255, 255]);
+        for (min_scale, max_scale, drawn) in [
+            (Some(19_000_000.0), None, true),
+            (Some(20_000_000.0), None, false),
+            (None, Some(20_000_000.0), true),
+            (None, Some(19_000_000.0), false),
+        ] {
+            let mut rule = fill_rule(None, "#FF0000", min_scale);
+            rule.max_scale = max_scale;
+            let layer = RenderLayer {
+                name: "landuse".to_string(),
+                features: vec![typed_feature("1", "A", square(0.0, 0.0, 10.0, 10.0))],
+                style: style_of(vec![rule]),
+            };
+            let expected = if drawn {
+                [255, 0, 0, 255]
+            } else {
+                [255, 255, 255, 255]
+            };
+            let png = render_map_with_backend(&request, &[layer], Backend::Cpu);
+            assert_eq!(
+                rgba_at(&png, 100, 50),
+                expected,
+                "{min_scale:?} {max_scale:?}"
+            );
+        }
     }
 
     #[test]
@@ -1365,14 +1409,11 @@ mod tests {
         let layer = RenderLayer {
             name: "landuse".to_string(),
             features: vec![typed_feature("1", "A", square(0.0, 0.0, 10.0, 10.0))],
-            style: Style {
-                name: None,
-                rules: vec![fill_rule(
-                    Some(Filter::Unsupported("PropertyIsLike".into())),
-                    "#FF0000",
-                    None,
-                )],
-            },
+            style: style_of(vec![fill_rule(
+                Some(Filter::Unsupported("PropertyIsLike".into())),
+                "#FF0000",
+                None,
+            )]),
         };
         let png = render_map(&request, &[layer]);
         assert_eq!(rgba_at(&png, 100, 50), [255, 255, 255, 255]);
@@ -1441,6 +1482,13 @@ mod tests {
             .any(|pixel| *pixel == want)
     }
 
+    fn style_of(rules: Vec<Rule>) -> Style {
+        Style {
+            name: None,
+            feature_type_styles: vec![rules],
+        }
+    }
+
     fn line_rule(symbolizers: Vec<Symbolizer>) -> Rule {
         Rule {
             name: None,
@@ -1474,13 +1522,10 @@ mod tests {
                 },
                 serde_json::json!({}),
             )],
-            style: Style {
-                name: None,
-                rules: vec![line_rule(vec![
-                    line_stroke("#FF0000", 20.0),
-                    line_stroke("#0000FF", 20.0),
-                ])],
-            },
+            style: style_of(vec![line_rule(vec![
+                line_stroke("#FF0000", 20.0),
+                line_stroke("#0000FF", 20.0),
+            ])]),
         };
         let png = render_map(&request, &[layer]);
         assert_eq!(
@@ -1502,20 +1547,17 @@ mod tests {
                 },
                 serde_json::json!({"name": "X"}),
             )],
-            style: Style {
-                name: None,
-                rules: vec![line_rule(vec![Symbolizer::Text(
-                    crate::sld::TextSymbolizer {
-                        label_property: "name".into(),
-                        font_family: None,
-                        font_size: Some(64.0),
-                        fill: Some(Fill {
-                            color: Some("#FF0000".into()),
-                            opacity: None,
-                        }),
-                    },
-                )])],
-            },
+            style: style_of(vec![line_rule(vec![Symbolizer::Text(
+                crate::sld::TextSymbolizer {
+                    label_property: "name".into(),
+                    font_family: None,
+                    font_size: Some(64.0),
+                    fill: Some(Fill {
+                        color: Some("#FF0000".into()),
+                        opacity: None,
+                    }),
+                },
+            )])]),
         };
         let png = render_map(&request, &[layer]);
         assert!(
@@ -1537,25 +1579,203 @@ mod tests {
                 },
                 serde_json::json!({"other": "X"}),
             )],
-            style: Style {
-                name: None,
-                rules: vec![line_rule(vec![Symbolizer::Text(
-                    crate::sld::TextSymbolizer {
-                        label_property: "name".into(),
-                        font_family: None,
-                        font_size: Some(32.0),
-                        fill: Some(Fill {
-                            color: Some("#FF0000".into()),
-                            opacity: None,
-                        }),
-                    },
-                )])],
-            },
+            style: style_of(vec![line_rule(vec![Symbolizer::Text(
+                crate::sld::TextSymbolizer {
+                    label_property: "name".into(),
+                    font_family: None,
+                    font_size: Some(32.0),
+                    fill: Some(Fill {
+                        color: Some("#FF0000".into()),
+                        opacity: None,
+                    }),
+                },
+            )])]),
         };
         let png = render_map(&request, &[layer]);
         assert!(
             !png_has_rgba(&png, [255, 0, 0, 255]),
             "no label when the property is absent"
         );
+    }
+
+    fn render_sld(geometry: Geometry, rules: &str, background: [u8; 4]) -> Vec<u8> {
+        let sld = crate::sld::parse_sld(&format!(
+            "<StyledLayerDescriptor><NamedLayer><UserStyle>{rules}</UserStyle></NamedLayer>\
+             </StyledLayerDescriptor>"
+        ))
+        .unwrap();
+        let mut request = map_request("0,0,10,10", 100, 100);
+        request.background = background;
+        let layer = RenderLayer {
+            name: "parcels".to_string(),
+            features: vec![Feature::new(
+                Some("1".into()),
+                geometry,
+                serde_json::json!({"type": "A"}),
+            )],
+            style: sld.named_layers[0].styles[0].clone(),
+        };
+        render_map_with_backend(&request, &[layer], Backend::Cpu)
+    }
+
+    fn polygon_rule(filter: &str, fill: &str) -> String {
+        format!(
+            "<Rule>{filter}<PolygonSymbolizer><Fill>\
+             <CssParameter name=\"fill\">{fill}</CssParameter>\
+             </Fill></PolygonSymbolizer></Rule>"
+        )
+    }
+
+    const WHITE_PIXEL: [u8; 4] = [255, 255, 255, 255];
+
+    #[test]
+    fn a_hole_in_a_polygon_is_not_filled() {
+        let Geometry::Polygon { mut coordinates } = square(1.0, 1.0, 9.0, 9.0) else {
+            unreachable!();
+        };
+        let Geometry::Polygon { coordinates: hole } = square(4.0, 4.0, 6.0, 6.0) else {
+            unreachable!();
+        };
+        coordinates.extend(hole);
+        let png = render_sld(
+            Geometry::Polygon { coordinates },
+            &polygon_rule("", "#FF0000"),
+            WHITE_BACKGROUND,
+        );
+        assert_eq!(rgba_at(&png, 50, 50), WHITE_PIXEL);
+        assert_eq!(rgba_at(&png, 25, 50), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn a_fill_without_a_stroke_has_no_outline() {
+        let png = render_sld(
+            square(2.0, 2.0, 8.0, 8.0),
+            &polygon_rule("", "#FF0000"),
+            WHITE_BACKGROUND,
+        );
+        // the square starts at pixel 20, where a one pixel outline is half over each side
+        assert_eq!(rgba_at(&png, 19, 50), WHITE_PIXEL);
+        assert_eq!(rgba_at(&png, 22, 50), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn a_stroke_without_a_fill_leaves_the_inside_empty() {
+        let png = render_sld(
+            square(2.0, 2.0, 8.0, 8.0),
+            "<Rule><PolygonSymbolizer><Stroke>\
+             <CssParameter name=\"stroke\">#0000FF</CssParameter>\
+             <CssParameter name=\"stroke-width\">4</CssParameter>\
+             </Stroke></PolygonSymbolizer></Rule>",
+            WHITE_BACKGROUND,
+        );
+        assert_eq!(rgba_at(&png, 50, 50), WHITE_PIXEL);
+        assert_eq!(rgba_at(&png, 20, 50), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn opacity_is_mixed_with_the_background() {
+        let png = render_sld(
+            square(2.0, 2.0, 8.0, 8.0),
+            "<Rule><PolygonSymbolizer>\
+             <Fill><CssParameter name=\"fill\">#FF0000</CssParameter>\
+             <CssParameter name=\"fill-opacity\">0.3</CssParameter></Fill>\
+             <Stroke><CssParameter name=\"stroke\">#0000FF</CssParameter>\
+             <CssParameter name=\"stroke-opacity\">0.5</CssParameter>\
+             <CssParameter name=\"stroke-width\">4</CssParameter></Stroke>\
+             </PolygonSymbolizer></Rule>",
+            WHITE_BACKGROUND,
+        );
+        // 0.7 of white is 178.5, and 0.5 of white is 127.5
+        let [red, green, blue, _] = rgba_at(&png, 50, 50);
+        assert_eq!(red, 255);
+        assert!((177..=180).contains(&green) && green == blue, "{green}");
+        let [red, green, blue, _] = rgba_at(&png, 19, 50);
+        assert_eq!(blue, 255);
+        assert!((126..=129).contains(&red) && red == green, "{red}");
+    }
+
+    #[test]
+    fn a_transparent_background_keeps_the_fill_color_and_its_opacity() {
+        let png = render_sld(
+            square(2.0, 2.0, 8.0, 8.0),
+            &polygon_rule("", "#FF000080"),
+            TRANSPARENT_BACKGROUND,
+        );
+        assert_eq!(rgba_at(&png, 5, 5), [0, 0, 0, 0]);
+        let [red, green, blue, alpha] = rgba_at(&png, 50, 50);
+        assert!(
+            red >= 253 && green == 0 && blue == 0,
+            "{red} {green} {blue}"
+        );
+        assert!((127..=129).contains(&alpha), "{alpha}");
+    }
+
+    #[test]
+    fn every_matching_rule_draws() {
+        let only_a = "<Filter><PropertyIsEqualTo><PropertyName>type</PropertyName>\
+                      <Literal>A</Literal></PropertyIsEqualTo></Filter>";
+        let outline = "<Rule><PolygonSymbolizer><Stroke>\
+                       <CssParameter name=\"stroke\">#0000FF</CssParameter>\
+                       <CssParameter name=\"stroke-width\">4</CssParameter>\
+                       </Stroke></PolygonSymbolizer></Rule>";
+        let unmatched = polygon_rule("<ElseFilter/>", "#00FF00");
+        for rules in [
+            format!("{}{outline}{unmatched}", polygon_rule(only_a, "#FF0000")),
+            format!(
+                "<FeatureTypeStyle>{}</FeatureTypeStyle><FeatureTypeStyle>{outline}</FeatureTypeStyle>",
+                polygon_rule(only_a, "#FF0000")
+            ),
+        ] {
+            let png = render_sld(square(2.0, 2.0, 8.0, 8.0), &rules, WHITE_BACKGROUND);
+            assert_eq!(rgba_at(&png, 50, 50), [255, 0, 0, 255], "{rules}");
+            assert_eq!(rgba_at(&png, 20, 50), [0, 0, 255, 255], "{rules}");
+        }
+    }
+
+    #[test]
+    fn an_else_rule_is_matched_inside_its_feature_type_style() {
+        let only_a = "<Filter><PropertyIsEqualTo><PropertyName>type</PropertyName>\
+                      <Literal>A</Literal></PropertyIsEqualTo></Filter>";
+        let only_b = only_a.replace(">A<", ">B<");
+        let rules = format!(
+            "<FeatureTypeStyle>{}</FeatureTypeStyle><FeatureTypeStyle>{}{}</FeatureTypeStyle>",
+            polygon_rule(only_a, "#FF0000"),
+            polygon_rule(&only_b, "#0000FF"),
+            polygon_rule("<ElseFilter/>", "#00FF00"),
+        );
+        let png = render_sld(square(2.0, 2.0, 8.0, 8.0), &rules, WHITE_BACKGROUND);
+        assert_eq!(rgba_at(&png, 50, 50), [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn a_mark_with_only_a_stroke_is_a_hollow_circle() {
+        let png = render_sld(
+            Geometry::Point {
+                coordinates: [5.0, 5.0],
+            },
+            "<Rule><PointSymbolizer><Graphic><Mark><WellKnownName>circle</WellKnownName><Stroke>\
+             <CssParameter name=\"stroke\">#0000FF</CssParameter>\
+             <CssParameter name=\"stroke-width\">4</CssParameter>\
+             </Stroke></Mark><Size>40</Size></Graphic></PointSymbolizer></Rule>",
+            WHITE_BACKGROUND,
+        );
+        assert_eq!(rgba_at(&png, 50, 50), WHITE_PIXEL);
+        assert_eq!(rgba_at(&png, 70, 50), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn every_part_of_a_geometry_collection_is_drawn() {
+        let collection = Geometry::GeometryCollection {
+            geometries: vec![
+                square(1.0, 1.0, 4.0, 4.0),
+                Geometry::GeometryCollection {
+                    geometries: vec![square(6.0, 6.0, 9.0, 9.0)],
+                },
+            ],
+        };
+        let png = render_sld(collection, &polygon_rule("", "#FF0000"), WHITE_BACKGROUND);
+        assert_eq!(rgba_at(&png, 25, 75), [255, 0, 0, 255]);
+        assert_eq!(rgba_at(&png, 75, 25), [255, 0, 0, 255]);
+        assert_eq!(rgba_at(&png, 50, 50), WHITE_PIXEL);
     }
 }

@@ -116,6 +116,8 @@ fn test_bbox_filter_parse_valid() {
 fn test_bbox_filter_parse_invalid() {
     assert!(BboxFilter::parse("1,2,3").is_none());
     assert!(BboxFilter::parse("not,valid,numbers,here").is_none());
+    assert!(BboxFilter::parse("1,x,2,3,4").is_none());
+    assert!(BboxFilter::parse("1,2,3,NaN").is_none());
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

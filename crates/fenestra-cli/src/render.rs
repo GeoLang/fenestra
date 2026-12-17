@@ -4,7 +4,7 @@
 //! 3857, so features get reprojected to match the request bbox before the
 //! core renderer maps world coordinates to pixels.
 
-use fenestra_core::crs::{lonlat_to_web_mercator, web_mercator_to_lonlat};
+use fenestra_core::crs::{EPSG_3857, EPSG_4326, lonlat_to_web_mercator, web_mercator_to_lonlat};
 use fenestra_core::renderer::RenderLayer;
 use fenestra_core::{Error, Feature, Geometry, Style, StyledLayerDescriptor};
 
@@ -13,6 +13,15 @@ use fenestra_core::{Error, Feature, Geometry, Style, StyledLayerDescriptor};
 pub enum Crs {
     Geographic,
     WebMercator,
+}
+
+impl Crs {
+    pub fn epsg_name(self) -> &'static str {
+        match self {
+            Crs::Geographic => EPSG_4326,
+            Crs::WebMercator => EPSG_3857,
+        }
+    }
 }
 
 pub struct RequestCrs {
@@ -125,6 +134,12 @@ fn project_geometry(geom: &Geometry, crs: Crs) -> Geometry {
                 })
                 .collect(),
         },
+        Geometry::GeometryCollection { geometries } => Geometry::GeometryCollection {
+            geometries: geometries
+                .iter()
+                .map(|part| project_geometry(part, crs))
+                .collect(),
+        },
     }
 }
 
@@ -148,21 +163,21 @@ pub fn build_layer(name: &str, features: &[Feature], crs: Crs, style: Style) -> 
     }
 }
 
-/// Resolve a style for a layer from a parsed SLD, or an empty style (which the
-/// renderer draws with sensible defaults).
-pub fn resolve_style(sld: Option<&StyledLayerDescriptor>, layer: &str) -> Style {
-    if let Some(sld) = sld {
-        let named = sld
-            .named_layers
-            .iter()
-            .find(|l| l.name == layer)
-            .or_else(|| sld.named_layers.first());
-        if let Some(style) = named.and_then(|l| l.styles.first()) {
-            return style.clone();
-        }
-    }
-    Style {
-        name: None,
-        rules: Vec::new(),
-    }
+pub fn resolve_style(sld: &StyledLayerDescriptor, layer: &str) -> Result<Style, Error> {
+    let named_layer = sld
+        .named_layers
+        .iter()
+        .find(|named_layer| named_layer.name == layer)
+        .or_else(|| sld.named_layers.first())
+        .ok_or_else(|| Error::InvalidRequest("no NamedLayer in SLD document".into()))?;
+    let drawn = named_layer
+        .styles
+        .first()
+        .filter(|style| style.rules().next().is_some());
+    drawn.cloned().ok_or_else(|| {
+        Error::InvalidRequest(format!(
+            "no UserStyle with a Rule in NamedLayer {}",
+            named_layer.name
+        ))
+    })
 }

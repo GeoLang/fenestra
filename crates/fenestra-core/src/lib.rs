@@ -44,5 +44,5 @@ pub use wfs::{
     DESCRIBE_FEATURE_TYPE_FORMAT, FeatureTypeSchema, GEOJSON_OUTPUT_FORMAT, WfsGetFeatureRequest,
     WfsResponse, describe_feature_type_xml, wfs_hits_xml,
 };
-pub use wms::{WmsGetMapRequest, WmsResponse};
+pub use wms::{TRANSPARENT_BACKGROUND, WHITE_BACKGROUND, WmsGetMapRequest, WmsResponse};
 pub use wmts::{WmtsGetTileRequest, WmtsResponse, wmts_capabilities_xml};

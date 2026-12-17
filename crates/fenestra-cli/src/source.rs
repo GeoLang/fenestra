@@ -4,8 +4,9 @@
 //! branch is `main` when present, otherwise the first branch.
 
 use async_trait::async_trait;
-use fenestra_core::{BboxFilter, Feature, FeatureCollection};
+use fenestra_core::{BboxFilter, Feature, Geometry};
 use serde::Deserialize;
+use serde_json::Value;
 
 // ptolemy answers a higher limit with this many rows and no error
 const PTOLEMY_PAGE: usize = 10_000;
@@ -82,6 +83,48 @@ struct BranchDto {
     name: String,
 }
 
+#[derive(Deserialize)]
+struct FeaturePageDto {
+    features: Vec<FeatureDto>,
+}
+
+#[derive(Deserialize)]
+struct FeatureDto {
+    id: Option<String>,
+    geometry: Option<Value>,
+    properties: Value,
+}
+
+fn drop_extra_ordinates(geometry: &mut Value) {
+    match geometry {
+        Value::Array(position) if position.first().is_some_and(Value::is_number) => {
+            position.truncate(2);
+        }
+        Value::Array(items) => items.iter_mut().for_each(drop_extra_ordinates),
+        Value::Object(members) => members.values_mut().for_each(drop_extra_ordinates),
+        _ => {}
+    }
+}
+
+impl From<FeatureDto> for Feature {
+    fn from(dto: FeatureDto) -> Self {
+        let geometry = dto.geometry.and_then(|mut geometry| {
+            drop_extra_ordinates(&mut geometry);
+            // postgis writes an empty point as a Point with no coordinates
+            Geometry::deserialize(geometry)
+                .inspect_err(|e| tracing::warn!(feature = ?dto.id, "no readable geometry: {e}"))
+                .ok()
+        });
+        Feature {
+            feature_type: "Feature".to_string(),
+            id: dto.id,
+            geometry,
+            properties: dto.properties,
+            links: Vec::new(),
+        }
+    }
+}
+
 /// Feature source backed by a running Ptolemy instance.
 pub struct PtolemyFeatureSource {
     base: String,
@@ -144,7 +187,7 @@ impl PtolemyFeatureSource {
     }
 
     async fn feature_page(&self, url: &str) -> Result<Vec<Feature>, SourceError> {
-        let fc: FeatureCollection = self
+        let page: FeaturePageDto = self
             .client
             .get(url)
             .send()
@@ -153,7 +196,7 @@ impl PtolemyFeatureSource {
             .json()
             .await
             .map_err(|e| SourceError::Upstream(e.to_string()))?;
-        Ok(fc.features)
+        Ok(page.features.into_iter().map(Feature::from).collect())
     }
 }
 

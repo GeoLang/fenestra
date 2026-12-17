@@ -269,9 +269,9 @@ fn wfs_feature_type_carries_its_crs_and_extent() {
         text(descendant(feature_type, WFS_NAMESPACE, "DefaultCRS")),
         "urn:ogc:def:crs:EPSG::4326"
     );
-    assert_eq!(
-        text(descendant(feature_type, WFS_NAMESPACE, "OtherCRS")),
-        "urn:ogc:def:crs:EPSG::3857"
+    assert!(
+        descendants(feature_type, WFS_NAMESPACE, "OtherCRS").is_empty(),
+        "GetFeature answers in EPSG:4326 only"
     );
     let bounding_box = descendant(feature_type, OWS_1_1_NAMESPACE, "WGS84BoundingBox");
     assert_eq!(

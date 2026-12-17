@@ -1,5 +1,6 @@
 use crate::ogcapi::{Feature, Geometry};
 use jung_mvt::{MvtFeature, MvtGeometry, MvtPolygon, MvtValue};
+use std::collections::BTreeMap;
 
 fn mvt_polygon(rings: &[Vec<[f64; 2]>]) -> Option<MvtPolygon> {
     let (exterior, holes) = rings.split_first()?;
@@ -9,17 +10,28 @@ fn mvt_polygon(rings: &[Vec<[f64; 2]>]) -> Option<MvtPolygon> {
     })
 }
 
-pub fn mvt_geometry(geometry: &Geometry) -> MvtGeometry {
+pub fn mvt_geometries(geometry: &Geometry) -> Vec<MvtGeometry> {
     match geometry {
-        Geometry::Point { coordinates } => MvtGeometry::Point(vec![*coordinates]),
-        Geometry::MultiPoint { coordinates } => MvtGeometry::Point(coordinates.clone()),
-        Geometry::LineString { coordinates } => MvtGeometry::LineString(vec![coordinates.clone()]),
-        Geometry::MultiLineString { coordinates } => MvtGeometry::LineString(coordinates.clone()),
+        Geometry::Point { coordinates } => vec![MvtGeometry::Point(vec![*coordinates])],
+        Geometry::MultiPoint { coordinates } => vec![MvtGeometry::Point(coordinates.clone())],
+        Geometry::LineString { coordinates } => {
+            vec![MvtGeometry::LineString(vec![coordinates.clone()])]
+        }
+        Geometry::MultiLineString { coordinates } => {
+            vec![MvtGeometry::LineString(coordinates.clone())]
+        }
         Geometry::Polygon { coordinates } => {
-            MvtGeometry::Polygon(mvt_polygon(coordinates).into_iter().collect())
+            vec![MvtGeometry::Polygon(
+                mvt_polygon(coordinates).into_iter().collect(),
+            )]
         }
         Geometry::MultiPolygon { coordinates } => {
-            MvtGeometry::Polygon(coordinates.iter().filter_map(|p| mvt_polygon(p)).collect())
+            vec![MvtGeometry::Polygon(
+                coordinates.iter().filter_map(|p| mvt_polygon(p)).collect(),
+            )]
+        }
+        Geometry::GeometryCollection { geometries } => {
+            geometries.iter().flat_map(mvt_geometries).collect()
         }
     }
 }
@@ -36,9 +48,11 @@ pub fn mvt_value(value: &serde_json::Value) -> Option<MvtValue> {
     }
 }
 
-pub fn mvt_feature(feature: &Feature) -> Option<MvtFeature> {
-    let geometry = mvt_geometry(feature.geometry.as_ref()?);
-    let properties = feature
+pub fn mvt_features(feature: &Feature) -> Vec<MvtFeature> {
+    let Some(geometry) = &feature.geometry else {
+        return Vec::new();
+    };
+    let properties: BTreeMap<String, MvtValue> = feature
         .properties
         .as_object()
         .map(|object| {
@@ -48,11 +62,14 @@ pub fn mvt_feature(feature: &Feature) -> Option<MvtFeature> {
                 .collect()
         })
         .unwrap_or_default();
-    Some(MvtFeature {
-        id: feature.id.as_ref().and_then(|id| id.parse().ok()),
-        geometry,
-        properties,
-    })
+    mvt_geometries(geometry)
+        .into_iter()
+        .map(|geometry| MvtFeature {
+            id: feature.id.as_ref().and_then(|id| id.parse().ok()),
+            geometry,
+            properties: properties.clone(),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -70,8 +87,8 @@ mod tests {
                 vec![vec![[2.0, 2.0], [3.0, 2.0], [3.0, 3.0], [2.0, 2.0]]],
             ],
         };
-        match mvt_geometry(&multi_polygon) {
-            MvtGeometry::Polygon(polygons) => {
+        match &mvt_geometries(&multi_polygon)[..] {
+            [MvtGeometry::Polygon(polygons)] => {
                 let hole_counts: Vec<usize> = polygons.iter().map(|p| p.holes.len()).collect();
                 assert_eq!(hole_counts, [1, 0]);
                 assert_eq!(polygons[1].exterior[1], [3.0, 2.0]);
@@ -82,8 +99,8 @@ mod tests {
         let multi_point = Geometry::MultiPoint {
             coordinates: vec![[0.0, 0.0], [1.0, 1.0]],
         };
-        match mvt_geometry(&multi_point) {
-            MvtGeometry::Point(points) => assert_eq!(points.len(), 2),
+        match &mvt_geometries(&multi_point)[..] {
+            [MvtGeometry::Point(points)] => assert_eq!(points.len(), 2),
             other => panic!("expected Point, got {other:?}"),
         }
     }
@@ -97,7 +114,7 @@ mod tests {
             },
             serde_json::json!({"name": "test", "lanes": 4, "tags": ["a"], "note": null}),
         );
-        let mvt = mvt_feature(&feature).expect("feature with a geometry");
+        let mvt = mvt_features(&feature).remove(0);
         assert_eq!(mvt.id, Some(42));
         assert_eq!(
             mvt.properties.get("name"),
@@ -114,7 +131,7 @@ mod tests {
             },
             serde_json::json!({}),
         );
-        assert_eq!(mvt_feature(&uuid_id).unwrap().id, None);
+        assert_eq!(mvt_features(&uuid_id)[0].id, None);
     }
 
     #[test]
@@ -126,6 +143,38 @@ mod tests {
             properties: serde_json::json!({}),
             links: Vec::new(),
         };
-        assert!(mvt_feature(&feature).is_none());
+        assert!(mvt_features(&feature).is_empty());
+    }
+
+    #[test]
+    fn a_geometry_collection_becomes_one_feature_per_part() {
+        let collection = Geometry::GeometryCollection {
+            geometries: vec![
+                Geometry::Point {
+                    coordinates: [0.5, 0.5],
+                },
+                Geometry::LineString {
+                    coordinates: vec![[0.0, 0.0], [1.0, 1.0]],
+                },
+            ],
+        };
+        let feature = Feature::new(
+            Some("7".to_string()),
+            collection,
+            serde_json::json!({"name": "a"}),
+        );
+        let features = mvt_features(&feature);
+        assert!(matches!(
+            [&features[0].geometry, &features[1].geometry],
+            [MvtGeometry::Point(_), MvtGeometry::LineString(_)]
+        ));
+        for part in &features {
+            assert_eq!(part.id, Some(7));
+            assert_eq!(
+                part.properties.get("name"),
+                Some(&MvtValue::String("a".to_string()))
+            );
+        }
+        assert_eq!(features.len(), 2);
     }
 }

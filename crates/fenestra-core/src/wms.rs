@@ -1,6 +1,9 @@
 use crate::Error;
 use serde::Deserialize;
 
+pub const WHITE_BACKGROUND: [u8; 4] = [255; 4];
+pub const TRANSPARENT_BACKGROUND: [u8; 4] = [0; 4];
+
 /// Parsed WMS GetMap request parameters.
 #[derive(Debug, Clone, Deserialize)]
 pub struct WmsGetMapRequest {
@@ -11,6 +14,7 @@ pub struct WmsGetMapRequest {
     pub width: u32,
     pub height: u32,
     pub format: String,
+    pub background: [u8; 4],
 }
 
 impl WmsGetMapRequest {
@@ -65,6 +69,7 @@ mod tests {
             width: 256,
             height: 256,
             format: "image/png".to_string(),
+            background: WHITE_BACKGROUND,
         };
         let bbox = req.parse_bbox().unwrap();
         assert_eq!(bbox, [-180.0, -90.0, 180.0, 90.0]);
@@ -80,6 +85,7 @@ mod tests {
             width: 256,
             height: 256,
             format: "image/png".to_string(),
+            background: WHITE_BACKGROUND,
         };
         assert_eq!(req.layer_names(), vec!["roads", "buildings", "water"]);
     }

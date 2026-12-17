@@ -198,7 +198,7 @@ fn report_decoration(style: &Style, report: &mut Report) {
     let mut fill_opacity = false;
     let mut graphic_detail = false;
 
-    for rule in &style.rules {
+    for rule in style.rules() {
         for symbolizer in &rule.symbolizers {
             let (fill, stroke) = match symbolizer {
                 Symbolizer::Text(_) => {
@@ -269,7 +269,7 @@ fn report_decoration(style: &Style, report: &mut Report) {
 
 fn colored_rules<'a>(style: &'a Style, report: &mut Report) -> Vec<ColoredRule<'a>> {
     let mut colored = Vec::new();
-    for (index, rule) in style.rules.iter().enumerate() {
+    for (index, rule) in style.rules().enumerate() {
         match rule_color(rule) {
             Some(color) => colored.push(ColoredRule { index, rule, color }),
             None => report.rule_level(

@@ -5,6 +5,9 @@
 //! in document order.
 
 use crate::Error;
+use quick_xml::escape::resolve_predefined_entity;
+use quick_xml::events::{BytesStart, Event};
+use quick_xml::{Reader, XmlVersion};
 
 /// A parsed SLD style document.
 #[derive(Debug, Clone)]
@@ -19,11 +22,16 @@ pub struct NamedLayer {
     pub styles: Vec<Style>,
 }
 
-/// A style containing one or more rules.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Style {
     pub name: Option<String>,
-    pub rules: Vec<Rule>,
+    pub feature_type_styles: Vec<Vec<Rule>>,
+}
+
+impl Style {
+    pub fn rules(&self) -> impl Iterator<Item = &Rule> {
+        self.feature_type_styles.iter().flatten()
+    }
 }
 
 /// A rendering rule with optional filter and symbolizers.
@@ -49,7 +57,7 @@ pub enum Filter {
         lower: String,
         upper: String,
     },
-    /// `<ElseFilter/>`: the features no other rule in the style matched.
+    /// `<ElseFilter/>`: the features no other rule in the FeatureTypeStyle matched.
     Else,
     /// A filter element this parser does not model, by its local element name.
     Unsupported(String),
@@ -135,108 +143,174 @@ pub struct Stroke {
     pub dash_array: Option<Vec<f64>>,
 }
 
+#[derive(Default)]
+struct Element {
+    name: String,
+    parameter_name: Option<String>,
+    children: Vec<Element>,
+    text: String,
+}
+
+impl Element {
+    fn open(start: &BytesStart<'_>) -> Result<Element, Error> {
+        let parameter_name = match start.try_get_attribute("name").map_err(unreadable_sld)? {
+            Some(attribute) => Some(
+                attribute
+                    .normalized_value(XmlVersion::Implicit1_0)
+                    .map_err(unreadable_sld)?
+                    .into_owned(),
+            ),
+            None => None,
+        };
+        Ok(Element {
+            name: start.local_name().as_ref().to_string(),
+            parameter_name,
+            children: Vec::new(),
+            text: String::new(),
+        })
+    }
+
+    fn children_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Element> {
+        self.children.iter().filter(move |child| child.name == name)
+    }
+
+    fn child(&self, name: &str) -> Option<&Element> {
+        self.children.iter().find(|child| child.name == name)
+    }
+
+    fn child_text(&self, name: &str) -> Option<String> {
+        self.child(name).map(|child| child.text.trim().to_string())
+    }
+
+    fn parameter(&self, name: &str) -> Option<&Element> {
+        self.children
+            .iter()
+            .find(|child| child.parameter_name.as_deref() == Some(name))
+    }
+
+    fn literal(&self) -> Option<&str> {
+        let text = self.child("Literal").unwrap_or(self).text.trim();
+        (!text.is_empty()).then_some(text)
+    }
+}
+
+fn unreadable_sld(reason: impl std::fmt::Display) -> Error {
+    Error::InvalidRequest(format!("the SLD is not readable XML: {reason}"))
+}
+
+const MAX_ELEMENT_DEPTH: usize = 256;
+
+fn parse_xml(xml: &str) -> Result<Element, Error> {
+    let mut reader = Reader::from_str(xml);
+    let mut open = vec![Element::default()];
+    loop {
+        let event = reader.read_event().map_err(unreadable_sld)?;
+        let current = open.last_mut().expect("the document holder stays open");
+        match event {
+            Event::Start(start) => {
+                // rust drops an element tree one stack frame per level, so deeper documents overflow the stack
+                if open.len() > MAX_ELEMENT_DEPTH {
+                    return Err(unreadable_sld(format!(
+                        "elements nest more than {MAX_ELEMENT_DEPTH} levels deep"
+                    )));
+                }
+                open.push(Element::open(&start)?);
+            }
+            Event::Empty(start) => current.children.push(Element::open(&start)?),
+            Event::End(_) => {
+                let closed = open
+                    .pop()
+                    .expect("quick-xml matches every end tag with its start tag");
+                open.last_mut()
+                    .expect("quick-xml matches every end tag with its start tag")
+                    .children
+                    .push(closed);
+            }
+            Event::Text(text) => current.text.push_str(&text.xml10_content()),
+            Event::CData(data) => current.text.push_str(&data.xml10_content()),
+            Event::GeneralRef(reference) => {
+                match reference.resolve_char_ref().map_err(unreadable_sld)? {
+                    Some(character) => current.text.push(character),
+                    None => {
+                        current
+                            .text
+                            .push_str(resolve_predefined_entity(&reference).ok_or_else(|| {
+                                unreadable_sld(format!("unknown entity &{};", &*reference))
+                            })?)
+                    }
+                }
+            }
+            Event::Eof => break,
+            Event::Comment(_) | Event::Decl(_) | Event::PI(_) | Event::DocType(_) => {}
+        }
+    }
+    // quick-xml reaches the end of a truncated document without an error
+    if open.len() > 1 {
+        return Err(unreadable_sld("the document ends inside an element"));
+    }
+    Ok(open.pop().expect("the document holder stays open"))
+}
+
 /// Parse an SLD XML document.
 pub fn parse_sld(xml: &str) -> Result<StyledLayerDescriptor, Error> {
-    let mut sld = StyledLayerDescriptor {
-        named_layers: Vec::new(),
-    };
-
-    // Simple XML parsing without external dependencies
-    let mut pos = 0;
-    let bytes = xml.as_bytes();
-
-    while let Some(layer_start) = find_tag(xml, pos, "NamedLayer") {
-        let layer_end = find_closing_tag(xml, layer_start, "NamedLayer")
-            .ok_or_else(|| Error::InvalidRequest("unclosed NamedLayer tag".into()))?;
-
-        let layer_content = &xml[layer_start..layer_end];
-        let name = extract_tag_content(layer_content, "Name").unwrap_or_default();
-
-        let mut styles = Vec::new();
-        let mut style_pos = 0;
-
-        while let Some(style_start) = find_tag(layer_content, style_pos, "UserStyle") {
-            let style_end = find_closing_tag(layer_content, style_start, "UserStyle")
-                .unwrap_or(layer_content.len());
-            let style_content = &layer_content[style_start..style_end];
-            let style_name = extract_tag_content(style_content, "Name");
-
-            let mut rules = Vec::new();
-            let mut rule_pos = 0;
-
-            while let Some(rule_start) = find_tag(style_content, rule_pos, "Rule") {
-                let rule_end = find_closing_tag(style_content, rule_start, "Rule")
-                    .unwrap_or(style_content.len());
-                let rule_content = &style_content[rule_start..rule_end];
-
-                let rule = parse_rule(rule_content);
-                rules.push(rule);
-                rule_pos = rule_end;
-            }
-
-            styles.push(Style {
-                name: style_name,
-                rules,
-            });
-            style_pos = style_end;
-        }
-
-        sld.named_layers.push(NamedLayer { name, styles });
-        pos = layer_end;
-        let _ = bytes; // suppress unused warning
-    }
-
-    Ok(sld)
-}
-
-fn parse_rule(content: &str) -> Rule {
-    let name = extract_tag_content(content, "Name");
-    let min_scale =
-        extract_tag_content(content, "MinScaleDenominator").and_then(|s| s.parse::<f64>().ok());
-    let max_scale =
-        extract_tag_content(content, "MaxScaleDenominator").and_then(|s| s.parse::<f64>().ok());
-
-    let symbolizers = parse_symbolizers(content);
-
-    Rule {
-        name,
-        filter: parse_filter(content),
-        min_scale,
-        max_scale,
-        symbolizers,
-    }
-}
-
-const SYMBOLIZER_TAGS: [&str; 4] = [
-    "PointSymbolizer",
-    "LineSymbolizer",
-    "PolygonSymbolizer",
-    "TextSymbolizer",
-];
-
-fn parse_symbolizers(content: &str) -> Vec<Symbolizer> {
-    let mut symbolizers = Vec::new();
-    let mut pos = 0;
-    while let Some((start, tag)) = next_symbolizer_tag(content, pos) {
-        let end = find_closing_tag(content, start, tag).unwrap_or(content.len());
-        let body = &content[start..end];
-        symbolizers.push(match tag {
-            "PointSymbolizer" => Symbolizer::Point(parse_point_symbolizer(body)),
-            "LineSymbolizer" => Symbolizer::Line(parse_line_symbolizer(body)),
-            "PolygonSymbolizer" => Symbolizer::Polygon(parse_polygon_symbolizer(body)),
-            "TextSymbolizer" => Symbolizer::Text(parse_text_symbolizer(body)),
-            _ => unreachable!(),
-        });
-        pos = end;
-    }
-    symbolizers
-}
-
-fn next_symbolizer_tag(content: &str, pos: usize) -> Option<(usize, &'static str)> {
-    SYMBOLIZER_TAGS
+    let document = parse_xml(xml)?;
+    let named_layers = document
+        .children
         .iter()
-        .filter_map(|tag| find_tag(content, pos, tag).map(|start| (start, *tag)))
-        .min_by_key(|(start, _)| *start)
+        .flat_map(|root| root.children_named("NamedLayer"))
+        .map(parse_named_layer)
+        .collect::<Result<_, _>>()?;
+    Ok(StyledLayerDescriptor { named_layers })
+}
+
+fn parse_named_layer(layer: &Element) -> Result<NamedLayer, Error> {
+    Ok(NamedLayer {
+        name: layer.child_text("Name").unwrap_or_default(),
+        styles: layer
+            .children_named("UserStyle")
+            .map(parse_user_style)
+            .collect::<Result<_, _>>()?,
+    })
+}
+
+fn parse_user_style(style: &Element) -> Result<Style, Error> {
+    let mut feature_type_styles = Vec::new();
+    for rule_parent in std::iter::once(style).chain(style.children_named("FeatureTypeStyle")) {
+        let rules: Vec<Rule> = rule_parent
+            .children_named("Rule")
+            .map(parse_rule)
+            .collect::<Result<_, _>>()?;
+        if !rules.is_empty() {
+            feature_type_styles.push(rules);
+        }
+    }
+    Ok(Style {
+        name: style.child_text("Name"),
+        feature_type_styles,
+    })
+}
+
+fn parse_rule(rule: &Element) -> Result<Rule, Error> {
+    let mut symbolizers = Vec::new();
+    for child in &rule.children {
+        symbolizers.push(match child.name.as_str() {
+            "PointSymbolizer" => Symbolizer::Point(parse_point_symbolizer(child)?),
+            "LineSymbolizer" => Symbolizer::Line(parse_line_symbolizer(child)?),
+            "PolygonSymbolizer" => Symbolizer::Polygon(PolygonSymbolizer {
+                fill: parse_fill(child)?,
+                stroke: parse_stroke(child)?,
+            }),
+            "TextSymbolizer" => Symbolizer::Text(parse_text_symbolizer(child)?),
+            _ => continue,
+        });
+    }
+    Ok(Rule {
+        name: rule.child_text("Name"),
+        filter: parse_filter(rule),
+        min_scale: child_number(rule, "MinScaleDenominator")?,
+        max_scale: child_number(rule, "MaxScaleDenominator")?,
+        symbolizers,
+    })
 }
 
 const COMPARISON_TAGS: [(&str, ComparisonOp); 6] = [
@@ -254,268 +328,157 @@ const COMPARISON_TAGS: [(&str, ComparisonOp); 6] = [
     ),
 ];
 
-fn parse_filter(content: &str) -> Option<Filter> {
-    if find_tag(content, 0, "ElseFilter").is_some() {
+fn parse_filter(rule: &Element) -> Option<Filter> {
+    if rule.child("ElseFilter").is_some() {
         return Some(Filter::Else);
     }
-
-    let start = find_tag(content, 0, "Filter")?;
-    let end = find_closing_tag(content, start, "Filter").unwrap_or(content.len());
-    let (name, body) = first_child_element(&content[start..end])?;
-
-    if let Some((_, op)) = COMPARISON_TAGS.iter().find(|(tag, _)| *tag == name) {
-        let property = extract_tag_content(body, "PropertyName");
-        let value = extract_tag_content(body, "Literal");
-        if let (Some(property), Some(value)) = (property, value) {
-            return Some(Filter::Comparison {
-                property,
-                op: *op,
-                value,
-            });
-        }
-    }
-
-    if name == "PropertyIsBetween" {
-        let property = extract_tag_content(body, "PropertyName");
-        let lower = extract_boundary(body, "LowerBoundary");
-        let upper = extract_boundary(body, "UpperBoundary");
-        if let (Some(property), Some(lower), Some(upper)) = (property, lower, upper) {
-            return Some(Filter::Between {
-                property,
-                lower,
-                upper,
-            });
-        }
-    }
-
-    Some(Filter::Unsupported(name))
+    let test = rule.child("Filter")?.children.first()?;
+    parse_comparison(test)
+        .or_else(|| parse_between(test))
+        .or_else(|| Some(Filter::Unsupported(test.name.clone())))
 }
 
-fn extract_boundary(content: &str, tag: &str) -> Option<String> {
-    let boundary = extract_tag_content(content, tag)?;
-    extract_tag_content(&boundary, "Literal").or(Some(boundary))
+fn parse_comparison(test: &Element) -> Option<Filter> {
+    let (_, op) = COMPARISON_TAGS.iter().find(|(tag, _)| *tag == test.name)?;
+    Some(Filter::Comparison {
+        property: test.child_text("PropertyName")?,
+        op: *op,
+        value: test.child_text("Literal")?,
+    })
 }
 
-/// The first element inside an already-opened container, as its local name and
-/// the document from that element onwards.
-fn first_child_element(content: &str) -> Option<(String, &str)> {
-    let after_open = content.find('>')? + 1;
-    let rest = &content[after_open..];
-
-    let mut offset = 0;
-    while let Some(idx) = rest[offset..].find('<') {
-        let start = offset + idx;
-        let after = &rest[start + 1..];
-        if after.starts_with('/') || after.starts_with('!') || after.starts_with('?') {
-            offset = start + 1;
-            continue;
-        }
-        let name_end = after.find(|c: char| c == '>' || c == '/' || c.is_whitespace())?;
-        let name = after[..name_end].rsplit(':').next()?.to_string();
-        return Some((name, &rest[start..]));
+fn parse_between(test: &Element) -> Option<Filter> {
+    if test.name != "PropertyIsBetween" {
+        return None;
     }
-    None
+    Some(Filter::Between {
+        property: test.child_text("PropertyName")?,
+        lower: test.child("LowerBoundary")?.literal()?.to_string(),
+        upper: test.child("UpperBoundary")?.literal()?.to_string(),
+    })
 }
 
-fn parse_point_symbolizer(content: &str) -> PointSymbolizer {
-    let mut graphic = Graphic {
-        mark: None,
-        size: None,
-        rotation: None,
+fn parse_point_symbolizer(symbolizer: &Element) -> Result<PointSymbolizer, Error> {
+    let graphic = match symbolizer.child("Graphic") {
+        Some(graphic) => Graphic {
+            mark: graphic.child("Mark").map(parse_mark).transpose()?,
+            size: child_number(graphic, "Size")?,
+            rotation: child_number(graphic, "Rotation")?,
+        },
+        None => Graphic {
+            mark: None,
+            size: None,
+            rotation: None,
+        },
     };
-
-    if let Some(g_start) = find_tag(content, 0, "Graphic") {
-        let g_end = find_closing_tag(content, g_start, "Graphic").unwrap_or(content.len());
-        let g_content = &content[g_start..g_end];
-
-        graphic.size = extract_tag_content(g_content, "Size").and_then(|s| s.parse::<f64>().ok());
-        graphic.rotation =
-            extract_tag_content(g_content, "Rotation").and_then(|s| s.parse::<f64>().ok());
-
-        if let Some(m_start) = find_tag(g_content, 0, "Mark") {
-            let m_end = find_closing_tag(g_content, m_start, "Mark").unwrap_or(g_content.len());
-            let m_content = &g_content[m_start..m_end];
-
-            let well_known_name =
-                extract_tag_content(m_content, "WellKnownName").unwrap_or_else(|| "square".into());
-            let fill = parse_fill(m_content);
-            let stroke = parse_stroke(m_content);
-
-            graphic.mark = Some(Mark {
-                well_known_name,
-                fill,
-                stroke,
-            });
-        }
-    }
-
-    PointSymbolizer { graphic }
+    Ok(PointSymbolizer { graphic })
 }
 
-fn parse_line_symbolizer(content: &str) -> LineSymbolizer {
-    let stroke = parse_stroke(content).unwrap_or(Stroke {
+fn parse_mark(mark: &Element) -> Result<Mark, Error> {
+    Ok(Mark {
+        well_known_name: mark
+            .child_text("WellKnownName")
+            .unwrap_or_else(|| "square".into()),
+        fill: parse_fill(mark)?,
+        stroke: parse_stroke(mark)?,
+    })
+}
+
+fn parse_line_symbolizer(symbolizer: &Element) -> Result<LineSymbolizer, Error> {
+    let stroke = parse_stroke(symbolizer)?.unwrap_or(Stroke {
         color: Some("#000000".into()),
         width: Some(1.0),
         opacity: None,
         dash_array: None,
     });
-    LineSymbolizer { stroke }
+    Ok(LineSymbolizer { stroke })
 }
 
-fn parse_polygon_symbolizer(content: &str) -> PolygonSymbolizer {
-    PolygonSymbolizer {
-        fill: parse_fill(content),
-        stroke: parse_stroke(content),
-    }
-}
-
-fn parse_text_symbolizer(content: &str) -> TextSymbolizer {
-    let label_property =
-        extract_tag_content(content, "PropertyName").unwrap_or_else(|| "name".into());
-    let font_family = extract_css_param(content, "font-family");
-    let font_size = extract_css_param(content, "font-size").and_then(|s| s.parse::<f64>().ok());
-    let fill = parse_fill(content);
-
-    TextSymbolizer {
+fn parse_text_symbolizer(symbolizer: &Element) -> Result<TextSymbolizer, Error> {
+    let label_property = symbolizer
+        .child("Label")
+        .and_then(|label| label.child_text("PropertyName"))
+        .unwrap_or_else(|| "name".into());
+    let (font_family, font_size) = match symbolizer.child("Font") {
+        Some(font) => (
+            parameter_text(font, "font-family")?,
+            parameter_number(font, "font-size")?,
+        ),
+        None => (None, None),
+    };
+    Ok(TextSymbolizer {
         label_property,
         font_family,
         font_size,
-        fill,
-    }
-}
-
-fn parse_fill(content: &str) -> Option<Fill> {
-    let fill_start = find_tag(content, 0, "Fill")?;
-    let fill_end = find_closing_tag(content, fill_start, "Fill").unwrap_or(content.len());
-    let fill_content = &content[fill_start..fill_end];
-
-    let color = extract_css_param(fill_content, "fill");
-    let opacity =
-        extract_css_param(fill_content, "fill-opacity").and_then(|s| s.parse::<f64>().ok());
-
-    Some(Fill { color, opacity })
-}
-
-fn parse_stroke(content: &str) -> Option<Stroke> {
-    let stroke_start = find_tag(content, 0, "Stroke")?;
-    let stroke_end = find_closing_tag(content, stroke_start, "Stroke").unwrap_or(content.len());
-    let stroke_content = &content[stroke_start..stroke_end];
-
-    let color = extract_css_param(stroke_content, "stroke");
-    let width =
-        extract_css_param(stroke_content, "stroke-width").and_then(|s| s.parse::<f64>().ok());
-    let opacity =
-        extract_css_param(stroke_content, "stroke-opacity").and_then(|s| s.parse::<f64>().ok());
-    let dash_array = extract_css_param(stroke_content, "stroke-dasharray").map(|s| {
-        s.split_whitespace()
-            .filter_map(|v| v.parse::<f64>().ok())
-            .collect()
-    });
-
-    Some(Stroke {
-        color,
-        width,
-        opacity,
-        dash_array,
+        fill: parse_fill(symbolizer)?,
     })
 }
 
-/// Extract content of a CSS parameter from SLD CssParameter element.
-fn extract_css_param(content: &str, name: &str) -> Option<String> {
-    // Look for <CssParameter name="X">value</CssParameter>
-    // or <se:CssParameter name="X">value</se:CssParameter>
-    let patterns = [format!("name=\"{}\"", name), format!("name='{}'", name)];
-
-    for pattern in &patterns {
-        if let Some(idx) = content.find(pattern.as_str()) {
-            // Find the > that closes this opening tag
-            let after_attr = idx + pattern.len();
-            if let Some(gt) = content[after_attr..].find('>') {
-                let value_start = after_attr + gt + 1;
-                // Find the closing </CssParameter> or </se:CssParameter>
-                if let Some(end) = content[value_start..].find("</") {
-                    let value = content[value_start..value_start + end].trim();
-                    return Some(value.to_string());
-                }
-            }
-        }
-    }
-    None
+fn parse_fill(symbolizer: &Element) -> Result<Option<Fill>, Error> {
+    let Some(fill) = symbolizer.child("Fill") else {
+        return Ok(None);
+    };
+    Ok(Some(Fill {
+        color: parameter_text(fill, "fill")?,
+        opacity: parameter_number(fill, "fill-opacity")?,
+    }))
 }
 
-// --- Simple XML helpers (no external dependency) ---
-
-/// Namespace prefixes seen on SLD/SE elements, plus the ones filters carry.
-const NAMESPACE_PREFIXES: [&str; 5] = ["", "se:", "sld:", "ogc:", "fes:"];
-
-fn tag_patterns(prefix_of: impl Fn(&str) -> String) -> Vec<String> {
-    NAMESPACE_PREFIXES.iter().map(|ns| prefix_of(ns)).collect()
+fn parse_stroke(symbolizer: &Element) -> Result<Option<Stroke>, Error> {
+    let Some(stroke) = symbolizer.child("Stroke") else {
+        return Ok(None);
+    };
+    let dash_array = parameter_text(stroke, "stroke-dasharray")?
+        .map(|dashes| {
+            dashes
+                .split(|character: char| character == ',' || character.is_whitespace())
+                .filter(|dash| !dash.is_empty())
+                .map(|dash| parse_number("stroke-dasharray", dash))
+                .collect::<Result<Vec<f64>, Error>>()
+        })
+        .transpose()?;
+    Ok(Some(Stroke {
+        color: parameter_text(stroke, "stroke")?,
+        width: parameter_number(stroke, "stroke-width")?,
+        opacity: parameter_number(stroke, "stroke-opacity")?,
+        dash_array,
+    }))
 }
 
-fn find_tag(content: &str, start: usize, tag: &str) -> Option<usize> {
-    let search = &content[start..];
-    // Match <Tag or <ns:Tag, ensuring it's an exact tag (not prefix of longer name)
-    let patterns = tag_patterns(|ns| format!("<{}{}", ns, tag));
-
-    let mut best: Option<usize> = None;
-    for pattern in &patterns {
-        let mut offset = 0;
-        while offset < search.len() {
-            if let Some(idx) = search[offset..].find(pattern.as_str()) {
-                let pos = offset + idx;
-                let after = pos + pattern.len();
-                if after < search.len() {
-                    let ch = search.as_bytes()[after];
-                    if ch == b'>'
-                        || ch == b' '
-                        || ch == b'/'
-                        || ch == b'\t'
-                        || ch == b'\n'
-                        || ch == b'\r'
-                    {
-                        let abs_idx = start + pos;
-                        best = Some(best.map_or(abs_idx, |b: usize| b.min(abs_idx)));
-                        break;
-                    }
-                }
-                offset = pos + 1;
-            } else {
-                break;
-            }
-        }
-    }
-    best
+fn literal_text(element: &Element, name: &str) -> Result<String, Error> {
+    element
+        .literal()
+        .map(str::to_string)
+        .ok_or_else(|| Error::InvalidRequest(format!("{name} in the SLD must be a literal value")))
 }
 
-fn find_closing_tag(content: &str, start: usize, tag: &str) -> Option<usize> {
-    let patterns = tag_patterns(|ns| format!("</{}{}>", ns, tag));
-
-    let search = &content[start..];
-    let mut best: Option<usize> = None;
-    for pattern in &patterns {
-        if let Some(idx) = search.find(pattern.as_str()) {
-            let abs_idx = start + idx + pattern.len();
-            best = Some(best.map_or(abs_idx, |b: usize| b.min(abs_idx)));
-        }
-    }
-    best
+fn parse_number(name: &str, text: &str) -> Result<f64, Error> {
+    text.parse::<f64>()
+        .ok()
+        .filter(|number| number.is_finite())
+        .ok_or_else(|| {
+            Error::InvalidRequest(format!("{name} in the SLD must be a number, got {text}"))
+        })
 }
 
-fn extract_tag_content(content: &str, tag: &str) -> Option<String> {
-    let start = find_tag(content, 0, tag)?;
-    let search = &content[start..];
-    let gt = search.find('>')?;
-    let value_start = start + gt + 1;
+fn child_number(parent: &Element, name: &str) -> Result<Option<f64>, Error> {
+    parent
+        .child(name)
+        .map(|child| parse_number(name, &literal_text(child, name)?))
+        .transpose()
+}
 
-    let patterns = tag_patterns(|ns| format!("</{}{}>", ns, tag));
+fn parameter_text(parent: &Element, name: &str) -> Result<Option<String>, Error> {
+    parent
+        .parameter(name)
+        .map(|parameter| literal_text(parameter, name))
+        .transpose()
+}
 
-    for pattern in &patterns {
-        if let Some(end_idx) = content[value_start..].find(pattern.as_str()) {
-            let value = content[value_start..value_start + end_idx].trim();
-            return Some(value.to_string());
-        }
-    }
-    None
+fn parameter_number(parent: &Element, name: &str) -> Result<Option<f64>, Error> {
+    parameter_text(parent, name)?
+        .map(|text| parse_number(name, &text))
+        .transpose()
 }
 
 #[cfg(test)]
@@ -556,7 +519,7 @@ mod tests {
             Some("building-style")
         );
 
-        let rule = &sld.named_layers[0].styles[0].rules[0];
+        let rule = &sld.named_layers[0].styles[0].feature_type_styles[0][0];
         assert_eq!(rule.name.as_deref(), Some("default"));
         assert_eq!(rule.symbolizers.len(), 1);
 
@@ -601,7 +564,7 @@ mod tests {
 </StyledLayerDescriptor>"#;
 
         let sld = parse_sld(sld_xml).unwrap();
-        let rule = &sld.named_layers[0].styles[0].rules[0];
+        let rule = &sld.named_layers[0].styles[0].feature_type_styles[0][0];
 
         if let Symbolizer::Point(ref ps) = rule.symbolizers[0] {
             assert_eq!(ps.graphic.size, Some(12.0));
@@ -641,7 +604,7 @@ mod tests {
 </StyledLayerDescriptor>"#;
 
         let sld = parse_sld(sld_xml).unwrap();
-        let rule = &sld.named_layers[0].styles[0].rules[0];
+        let rule = &sld.named_layers[0].styles[0].feature_type_styles[0][0];
 
         if let Symbolizer::Line(ref ls) = rule.symbolizers[0] {
             assert_eq!(ls.stroke.color.as_deref(), Some("#333333"));
@@ -687,7 +650,7 @@ mod tests {
 </StyledLayerDescriptor>"#;
 
         let sld = parse_sld(sld_xml).unwrap();
-        let rules = &sld.named_layers[0].styles[0].rules;
+        let rules = &sld.named_layers[0].styles[0].feature_type_styles[0];
         assert_eq!(
             rules[0].filter,
             Some(Filter::Comparison {
@@ -733,7 +696,7 @@ mod tests {
 </StyledLayerDescriptor>"#;
 
         let sld = parse_sld(sld_xml).unwrap();
-        let rule = &sld.named_layers[0].styles[0].rules[0];
+        let rule = &sld.named_layers[0].styles[0].feature_type_styles[0][0];
         assert_eq!(rule.min_scale, Some(10000.0));
         assert_eq!(rule.max_scale, Some(500000.0));
     }
@@ -777,7 +740,7 @@ mod tests {
 </StyledLayerDescriptor>"#;
 
         let sld = parse_sld(sld_xml).unwrap();
-        let symbolizers = &sld.named_layers[0].styles[0].rules[0].symbolizers;
+        let symbolizers = &sld.named_layers[0].styles[0].feature_type_styles[0][0].symbolizers;
         assert_eq!(symbolizers.len(), 4);
         match &symbolizers[0] {
             Symbolizer::Line(line) => assert_eq!(line.stroke.width, Some(8.0)),
@@ -804,5 +767,122 @@ mod tests {
             matches!(symbolizers[3], Symbolizer::Point(_)),
             "point comes last even though the old parser always collected points first"
         );
+    }
+
+    fn first_style(rules: &str) -> Result<Style, Error> {
+        let sld = parse_sld(&format!(
+            "<StyledLayerDescriptor><NamedLayer><Name>a</Name><UserStyle>{rules}</UserStyle>\
+             </NamedLayer></StyledLayerDescriptor>"
+        ))?;
+        Ok(sld.named_layers[0].styles[0].clone())
+    }
+
+    #[test]
+    fn entities_and_cdata_in_text_are_decoded() {
+        let style = first_style(
+            "<Rule><Filter><PropertyIsEqualTo><PropertyName>use</PropertyName>\
+             <Literal>R&amp;D &#233;<![CDATA[ <1>]]></Literal></PropertyIsEqualTo></Filter></Rule>",
+        )
+        .unwrap();
+        assert_eq!(
+            style.feature_type_styles[0][0].filter,
+            Some(Filter::Comparison {
+                property: "use".into(),
+                op: ComparisonOp::EqualTo,
+                value: "R&D \u{e9} <1>".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn rules_in_comments_are_not_parsed() {
+        let style = first_style(
+            "<!-- <Rule><Name>old</Name></Rule> --><Rule><Name>new<!-- x --></Name></Rule>",
+        )
+        .unwrap();
+        let names: Vec<_> = style.rules().map(|rule| rule.name.as_deref()).collect();
+        assert_eq!(names, [Some("new")]);
+    }
+
+    #[test]
+    fn rules_stay_grouped_by_feature_type_style() {
+        let style = first_style(
+            "<FeatureTypeStyle><Rule><Name>a</Name></Rule><Rule><Name>b</Name></Rule>\
+             </FeatureTypeStyle><FeatureTypeStyle><Rule><Name>c</Name></Rule></FeatureTypeStyle>",
+        )
+        .unwrap();
+        let rule_counts: Vec<usize> = style.feature_type_styles.iter().map(Vec::len).collect();
+        assert_eq!(rule_counts, [2, 1]);
+    }
+
+    #[test]
+    fn a_halo_fill_is_not_the_label_fill() {
+        let style = first_style(
+            "<Rule><TextSymbolizer><Label><PropertyName>title</PropertyName></Label>\
+             <Halo><Fill><CssParameter name=\"fill\">#FFFFFF</CssParameter></Fill></Halo>\
+             <Fill><CssParameter name=\"fill\">#112233</CssParameter></Fill>\
+             </TextSymbolizer></Rule>",
+        )
+        .unwrap();
+        let Symbolizer::Text(text) = &style.feature_type_styles[0][0].symbolizers[0] else {
+            panic!("expected text symbolizer");
+        };
+        assert_eq!(text.label_property, "title");
+        assert_eq!(
+            text.fill.as_ref().unwrap().color.as_deref(),
+            Some("#112233")
+        );
+    }
+
+    #[test]
+    fn an_arithmetic_filter_is_unsupported() {
+        let style = first_style(
+            "<Rule><Filter><PropertyIsBetween>\
+             <Div><PropertyName>pop</PropertyName><PropertyName>area</PropertyName></Div>\
+             <LowerBoundary><Literal>0</Literal></LowerBoundary>\
+             <UpperBoundary><Literal>9</Literal></UpperBoundary>\
+             </PropertyIsBetween></Filter></Rule>",
+        )
+        .unwrap();
+        assert_eq!(
+            style.feature_type_styles[0][0].filter,
+            Some(Filter::Unsupported("PropertyIsBetween".into()))
+        );
+    }
+
+    #[test]
+    fn unreadable_documents_are_errors() {
+        let nested = "<a>".repeat(100_000);
+        for xml in [
+            "<StyledLayerDescriptor><NamedLayer>",
+            "<StyledLayerDescriptor></NamedLayer>",
+            "<StyledLayerDescriptor>&undeclared;</StyledLayerDescriptor>",
+            nested.as_str(),
+        ] {
+            assert!(
+                matches!(parse_sld(xml), Err(Error::InvalidRequest(_))),
+                "{}",
+                &xml[..xml.len().min(60)]
+            );
+        }
+    }
+
+    #[test]
+    fn values_that_are_not_numbers_are_errors() {
+        for rule in [
+            "<MinScaleDenominator>1:5000</MinScaleDenominator>",
+            "<PolygonSymbolizer><Fill><CssParameter name=\"fill-opacity\">half</CssParameter></Fill>\
+             </PolygonSymbolizer>",
+            "<LineSymbolizer><Stroke><CssParameter name=\"stroke-width\"><PropertyName>lanes\
+             </PropertyName></CssParameter></Stroke></LineSymbolizer>",
+        ] {
+            assert!(
+                matches!(
+                    first_style(&format!("<Rule>{rule}</Rule>")),
+                    Err(Error::InvalidRequest(_))
+                ),
+                "{rule}"
+            );
+        }
     }
 }

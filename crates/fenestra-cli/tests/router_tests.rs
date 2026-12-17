@@ -88,9 +88,35 @@ impl FeatureSource for MemSource {
     }
 }
 
+struct UnreachableSource {
+    collections: Vec<Collection>,
+}
+
+#[async_trait]
+impl FeatureSource for UnreachableSource {
+    async fn collections(&self) -> Result<Vec<Collection>, SourceError> {
+        if self.collections.is_empty() {
+            return Err(SourceError::Upstream("connection refused".into()));
+        }
+        Ok(self.collections.clone())
+    }
+
+    async fn features(
+        &self,
+        _layer: &str,
+        _query: &FeatureQuery,
+    ) -> Result<Vec<Feature>, SourceError> {
+        Err(SourceError::Upstream("connection refused".into()))
+    }
+}
+
 fn app() -> axum::Router {
+    app_with(Arc::new(MemSource::monaco()))
+}
+
+fn app_with(source: Arc<dyn FeatureSource>) -> axum::Router {
     let state = AppState {
-        source: Arc::new(MemSource::monaco()),
+        source,
         coverages: Arc::new(fenestra_cli::coverage::CoverageCatalog::new(
             "nonexistent-coverage-dir",
         )),
@@ -100,7 +126,11 @@ fn app() -> axum::Router {
 }
 
 async fn get(uri: &str) -> (StatusCode, Vec<u8>) {
-    let response = app()
+    get_from(app(), uri).await
+}
+
+async fn get_from(app: axum::Router, uri: &str) -> (StatusCode, Vec<u8>) {
+    let response = app
         .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
         .await
         .unwrap();
@@ -216,6 +246,110 @@ async fn wms_getmap_refuses_an_image_outside_the_size_limits() {
     }
 }
 
+fn percent_encoded(text: &str) -> String {
+    text.bytes().map(|byte| format!("%{byte:02X}")).collect()
+}
+
+fn assert_ows_exception(body: Vec<u8>, code: &str) {
+    let xml = String::from_utf8(body).unwrap();
+    let document = roxmltree::Document::parse(&xml).expect("well formed exception report");
+    let exception = descendant(document.root_element(), OWS_1_1_NAMESPACE, "Exception");
+    assert_eq!(exception.attribute("exceptionCode"), Some(code), "{xml}");
+}
+
+#[tokio::test]
+async fn wms_getmap_refuses_a_style_it_cannot_read() {
+    for sld in [
+        "<StyledLayerDescriptor><NamedLayer>",
+        "<StyledLayerDescriptor/>",
+        "<StyledLayerDescriptor><NamedLayer><UserStyle/></NamedLayer></StyledLayerDescriptor>",
+        "<StyledLayerDescriptor><NamedLayer><UserStyle><Rule><PointSymbolizer><Graphic>\
+         <Size>big</Size></Graphic></PointSymbolizer></Rule></UserStyle></NamedLayer>\
+         </StyledLayerDescriptor>",
+    ] {
+        let (status, body) = get(&format!(
+            "/wms?request=GetMap&layers=monaco_pois&crs=EPSG:4326&bbox=0,0,1,1&sld_body={}",
+            percent_encoded(sld)
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{sld}");
+        assert_ows_exception(body, "InvalidParameterValue");
+    }
+}
+
+#[tokio::test]
+async fn wms_getmap_compares_the_scale_limits_of_a_rule_in_meters() {
+    // 0.04 degrees over 256 pixels of 0.28 mm is a scale of 1 to 62,120
+    for (limit, drawn) in [
+        ("<MinScaleDenominator>62000</MinScaleDenominator>", true),
+        ("<MinScaleDenominator>62200</MinScaleDenominator>", false),
+        ("<MaxScaleDenominator>62200</MaxScaleDenominator>", true),
+        ("<MaxScaleDenominator>62000</MaxScaleDenominator>", false),
+    ] {
+        let sld = percent_encoded(&format!(
+            "<StyledLayerDescriptor><NamedLayer><UserStyle><Rule>{limit}<PointSymbolizer/>\
+             </Rule></UserStyle></NamedLayer></StyledLayerDescriptor>"
+        ));
+        for request in [
+            "version=1.3.0&crs=CRS:84&bbox=7.40,43.72,7.44,43.75",
+            "version=1.3.0&crs=EPSG:4326&bbox=43.72,7.40,43.75,7.44",
+            "version=1.3.0&crs=urn:ogc:def:crs:EPSG::4326&bbox=43.72,7.40,43.75,7.44",
+        ] {
+            let (status, body) = get(&format!(
+                "/wms?request=GetMap&layers=monaco_pois&{request}&width=256&height=256&sld_body={sld}"
+            ))
+            .await;
+            assert_eq!(status, StatusCode::OK, "{request}");
+            assert_eq!(is_drawn(&body, 256, 177, 92), drawn, "{limit} {request}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn wms_getmap_background_follows_transparent_and_bgcolor() {
+    for (parameters, background) in [
+        ("", [255, 255, 255, 255]),
+        ("&transparent=false", [255, 255, 255, 255]),
+        ("&transparent=TRUE", [0, 0, 0, 0]),
+        ("&TRANSPARENT=true&BGCOLOR=0x102030", [0, 0, 0, 0]),
+        ("&BGCOLOR=0x102030", [16, 32, 48, 255]),
+    ] {
+        let (status, body) = get(&format!(
+            "/wms?request=GetMap&layers=monaco_pois&crs=EPSG:4326&bbox=0,0,1,1\
+             &width=8&height=8{parameters}"
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{parameters}");
+        assert_eq!(decode_png(&body)[..4], background, "{parameters}");
+    }
+    for parameters in ["transparent=yes", "bgcolor=red", "bgcolor=0xFFF"] {
+        let (status, body) = get(&format!(
+            "/wms?request=GetMap&layers=monaco_pois&crs=EPSG:4326&bbox=0,0,1,1&{parameters}"
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{parameters}");
+        assert_ows_exception(body, "InvalidParameterValue");
+    }
+}
+
+#[tokio::test]
+async fn capabilities_of_an_unreachable_source_are_an_upstream_error() {
+    for collections in [Vec::new(), MemSource::monaco().collections] {
+        for uri in [
+            "/wms?request=GetCapabilities",
+            "/wfs?request=GetCapabilities",
+            "/wmts?request=GetCapabilities",
+        ] {
+            let source = UnreachableSource {
+                collections: collections.clone(),
+            };
+            let (status, body) = get_from(app_with(Arc::new(source)), uri).await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{uri}");
+            assert_ows_exception(body, "NoApplicableCode");
+        }
+    }
+}
+
 #[tokio::test]
 async fn wms_getmap_does_not_fetch_an_sld_url() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -315,6 +449,33 @@ async fn wmts_tile_returns_png() {
 }
 
 #[tokio::test]
+async fn wmts_tile_is_transparent_where_nothing_is_drawn() {
+    let (_, body) =
+        get("/wmts?request=GetTile&layer=monaco_pois&tilematrix=0&tilerow=0&tilecol=0").await;
+    assert_eq!(decode_png(&body)[..4], [0, 0, 0, 0]);
+}
+
+#[tokio::test]
+async fn wmts_refuses_a_tile_outside_the_tile_matrix_set() {
+    for (tile, code) in [
+        ("tilerow=0&tilecol=0", "MissingParameterValue"),
+        (
+            "tilematrix=EPSG:3857:5&tilerow=0&tilecol=0",
+            "InvalidParameterValue",
+        ),
+        ("tilematrix=25&tilerow=0&tilecol=0", "InvalidParameterValue"),
+        ("tilematrix=1&tilerow=2&tilecol=0", "InvalidParameterValue"),
+        ("tilematrix=1&tilerow=0&tilecol=2", "InvalidParameterValue"),
+    ] {
+        let (status, body) = get(&format!("/wmts?request=GetTile&layer=monaco_pois&{tile}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{tile}");
+        assert_ows_exception(body, code);
+    }
+    let (status, _) = get("/wmts/monaco_pois/WebMercatorQuad/1/2/0.png").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn wmts_rest_tile_returns_png() {
     let (status, body) = get("/wmts/monaco_pois/WebMercatorQuad/0/0/0.png").await;
     assert_eq!(status, StatusCode::OK);
@@ -329,6 +490,18 @@ async fn ogc_collections_lists_datasets() {
     let cols = json["collections"].as_array().unwrap();
     assert_eq!(cols.len(), 1);
     assert_eq!(cols[0]["id"], "monaco_pois");
+    assert_eq!(
+        cols[0]["crs"],
+        serde_json::json!(["http://www.opengis.net/def/crs/OGC/1.3/CRS84"])
+    );
+}
+
+#[tokio::test]
+async fn ogc_items_refuse_a_bbox_that_is_not_four_numbers() {
+    for bbox in ["7.4,43.7,7.5", "a,b,c,d", "7.4,43.7,x,7.5,43.8"] {
+        let (status, _) = get(&format!("/ogc/collections/monaco_pois/items?bbox={bbox}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bbox}");
+    }
 }
 
 #[tokio::test]

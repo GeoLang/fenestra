@@ -22,6 +22,9 @@ pub enum Geometry {
     MultiPolygon {
         coordinates: Vec<Vec<Vec<[f64; 2]>>>,
     },
+    GeometryCollection {
+        geometries: Vec<Geometry>,
+    },
 }
 
 impl Geometry {
@@ -34,6 +37,7 @@ impl Geometry {
             Geometry::MultiPoint { .. } => "MultiPoint",
             Geometry::MultiLineString { .. } => "MultiLineString",
             Geometry::MultiPolygon { .. } => "MultiPolygon",
+            Geometry::GeometryCollection { .. } => "GeometryCollection",
         }
     }
 
@@ -49,6 +53,9 @@ impl Geometry {
             }
             Geometry::MultiPolygon { coordinates } => {
                 coordinates.iter().flat_map(|part| part.concat()).collect()
+            }
+            Geometry::GeometryCollection { geometries } => {
+                geometries.iter().flat_map(Geometry::coordinates).collect()
             }
         }
     }
@@ -204,18 +211,22 @@ impl BboxFilter {
     pub fn parse(bbox_str: &str) -> Option<Self> {
         let parts: Vec<f64> = bbox_str
             .split(',')
-            .filter_map(|s| s.trim().parse().ok())
-            .collect();
-        if parts.len() == 4 {
-            Some(Self {
-                min_x: parts[0],
-                min_y: parts[1],
-                max_x: parts[2],
-                max_y: parts[3],
+            .map(|s| {
+                s.trim()
+                    .parse()
+                    .ok()
+                    .filter(|value: &f64| value.is_finite())
             })
-        } else {
-            None
-        }
+            .collect::<Option<_>>()?;
+        let [min_x, min_y, max_x, max_y] = parts[..] else {
+            return None;
+        };
+        Some(Self {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        })
     }
 }
 

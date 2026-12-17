@@ -8,6 +8,8 @@ const WMTS_SCHEMA_LOCATION: &str =
     "http://schemas.opengis.net/wmts/1.0/wmtsGetCapabilities_response.xsd";
 /// The only tile matrix set this server serves.
 const WEB_MERCATOR_QUAD: &str = "WebMercatorQuad";
+/// Highest level of the tile grid a tile is served at.
+const MAX_TILE_MATRIX: u32 = 24;
 /// The only style, since tiles render unstyled.
 const DEFAULT_STYLE: &str = "default";
 
@@ -17,7 +19,7 @@ pub struct WmtsGetTileRequest {
     pub layer: String,
     pub style: String,
     pub tile_matrix_set: String,
-    pub tile_matrix: String,
+    pub tile_matrix: u32,
     pub tile_row: u32,
     pub tile_col: u32,
     pub format: String,
@@ -36,11 +38,27 @@ impl WmtsGetTileRequest {
         if layer.is_empty() {
             return Err(Error::InvalidRequest("layer must not be empty".into()));
         }
+        let tile_matrix = tile_matrix
+            .parse::<u32>()
+            .ok()
+            .filter(|level| *level <= MAX_TILE_MATRIX)
+            .ok_or_else(|| {
+                Error::InvalidRequest(format!(
+                    "TileMatrix must be a level from 0 to {MAX_TILE_MATRIX}, got {tile_matrix}"
+                ))
+            })?;
+        let matrix_width = 2u32.pow(tile_matrix);
+        if tile_row >= matrix_width || tile_col >= matrix_width {
+            return Err(Error::InvalidRequest(format!(
+                "TileRow and TileCol must be below {matrix_width} at TileMatrix {tile_matrix}, \
+                 got {tile_row} and {tile_col}"
+            )));
+        }
         Ok(Self {
             layer: layer.to_string(),
             style: style.to_string(),
             tile_matrix_set: tile_matrix_set.to_string(),
-            tile_matrix: tile_matrix.to_string(),
+            tile_matrix,
             tile_row,
             tile_col,
             format: format.to_string(),
@@ -49,8 +67,7 @@ impl WmtsGetTileRequest {
 
     /// Convert tile coordinates to geographic bounding box (Web Mercator, EPSG:3857).
     pub fn tile_bounds(&self) -> (f64, f64, f64, f64) {
-        let z: u32 = self.tile_matrix.parse().unwrap_or(0);
-        let n = 2.0_f64.powi(z as i32);
+        let n = 2.0_f64.powi(self.tile_matrix as i32);
         let x = self.tile_col as f64;
         let y = self.tile_row as f64;
 
