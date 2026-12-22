@@ -73,9 +73,12 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state)
         .layer(middleware::from_fn_with_state(
             platform_auth::TokenGate::new(std::env::var_os("FENESTRA_JWT_SECRET").map(|secret| {
-                secret
+                let secret = secret
                     .into_string()
-                    .unwrap_or_else(|_| panic!("FENESTRA_JWT_SECRET is set but not UTF-8"))
+                    .unwrap_or_else(|_| panic!("FENESTRA_JWT_SECRET is set but not UTF-8"));
+                platform_auth::check_signing_secret("FENESTRA_JWT_SECRET", &secret)
+                    .unwrap_or_else(|error| panic!("{error}"));
+                secret
             })),
             platform_auth::auth_middleware,
         ))

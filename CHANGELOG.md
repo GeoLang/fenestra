@@ -6,6 +6,9 @@ All notable changes to this project will be documented in this file.
 
 ### Security
 
+- 2026-12-22: the server refuses to start when `FENESTRA_JWT_SECRET` is set but
+  blank or under 32 bytes. `docker-compose.yml` reads the variable and falls back
+  to a development secret of 35 bytes, its old one had 23.
 - 2026-12-17: WMS GetMap answers 400 to an `SLD=<url>` parameter, where it
   fetched any address from inside the server's network. Send the document in
   `SLD_BODY`.

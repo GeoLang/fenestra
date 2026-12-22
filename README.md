@@ -78,7 +78,7 @@ With the binary installed, use `fenestra serve` in place of `cargo run`.
 |---|---|---|
 | `PTOLEMY_URL` | `http://ptolemy:3000` | feature source |
 | `COVERAGE_DIR` | `coverages` | GeoTIFF coverages for WCS |
-| `FENESTRA_JWT_SECRET` | unset (auth off) | JWT secret for `Authorization: Bearer`. Health, probes and metrics stay public |
+| `FENESTRA_JWT_SECRET` | unset (auth off) | JWT secret for `Authorization: Bearer`, at least 32 bytes. The server refuses to start when it is blank or shorter. Health, probes and metrics stay public |
 | `FENESTRA_PUBLIC_URL` | `http://<host>:<port>` | externally reachable base URL, path prefix included, for every capabilities document and OGC API link. Set it behind a reverse proxy |
 
 ## Crates

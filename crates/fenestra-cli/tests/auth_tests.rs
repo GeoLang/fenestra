@@ -48,7 +48,12 @@ async fn status(uri: &str, method: &str) -> StatusCode {
 #[tokio::test]
 async fn sld_symbology_needs_a_token_when_auth_is_on() {
     // cargo runs every test in this file in one process, so this env var reaches all of them
-    unsafe { std::env::set_var("FENESTRA_JWT_SECRET", "test-secret") };
+    unsafe {
+        std::env::set_var(
+            "FENESTRA_JWT_SECRET",
+            "test-secret-0123456789abcdef0123456789abcdef",
+        )
+    };
 
     assert_eq!(
         status("/sld/symbology", "POST").await,
