@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-22
+
 ### Security
 
 - 2026-12-22: the server refuses to start when `FENESTRA_JWT_SECRET` is set but
