@@ -9,9 +9,11 @@
 
 use crate::crs::{EPSG_4326, METERS_PER_DEGREE};
 use crate::ogcapi::{Feature, Geometry};
-use crate::sld::{ComparisonOp, Fill, Filter, Rule, Stroke, Style, Symbolizer, TextSymbolizer};
+use crate::sld::{ComparisonOp, Filter, Rule, Stroke, Style, Symbolizer, TextSymbolizer};
 use crate::wms::WmsGetMapRequest;
 use std::sync::OnceLock;
+
+mod symbols;
 
 /// Bundled Caladea (Apache-2.0) so GetMap labels do not need a system font.
 const LABEL_FONT: &[u8] = include_bytes!("../fonts/Caladea-Regular.ttf");
@@ -53,6 +55,7 @@ impl Default for Backend {
 const UNSTYLED_POINT_SIZE: f32 = 6.0;
 const DEFAULT_POINT_SIZE: f64 = 8.0;
 const DEFAULT_STROKE_WIDTH: f64 = 1.0;
+const MITER_LIMIT: f32 = 4.0;
 
 pub fn symbol_overhang_pixels(style: &Style) -> f64 {
     if style.feature_type_styles.is_empty() {
@@ -70,7 +73,8 @@ pub fn symbol_overhang_pixels(style: &Style) -> f64 {
                     .as_ref()
                     .and_then(|mark| mark.stroke.as_ref());
                 let size = point.graphic.size.unwrap_or(DEFAULT_POINT_SIZE);
-                (size + outline.map_or(0.0, stroke_width)) / 2.0
+                let miter_width = outline.map_or(0.0, stroke_width) * f64::from(MITER_LIMIT);
+                (size * std::f64::consts::SQRT_2 + miter_width) / 2.0
             }
             Symbolizer::Line(line) => stroke_width(&line.stroke) / 2.0,
             Symbolizer::Polygon(polygon) => polygon.stroke.as_ref().map_or(0.0, stroke_width) / 2.0,
@@ -202,33 +206,12 @@ fn matching_rule_indices(feature: &Feature, rules: &[Rule], denom: f64) -> Vec<u
 // ─── CPU Backend (tiny-skia) ─────────────────────────────────────────────────
 
 mod cpu {
+    use super::symbols::{Canvas, MapTransform, draw_layer, fill_color};
     use super::*;
 
-    /// Affine transform from world coordinates to pixel coordinates.
-    struct MapTransform {
-        scale_x: f64,
-        scale_y: f64,
-        offset_x: f64,
-        offset_y: f64,
-    }
-
-    impl MapTransform {
-        fn new(width: u32, height: u32, bbox: &[f64; 4]) -> Self {
-            let world_width = bbox[2] - bbox[0];
-            let world_height = bbox[3] - bbox[1];
-            Self {
-                scale_x: width as f64 / world_width,
-                scale_y: height as f64 / world_height,
-                offset_x: bbox[0],
-                offset_y: bbox[3],
-            }
-        }
-
-        fn world_to_pixel(&self, x: f64, y: f64) -> (f32, f32) {
-            let px = ((x - self.offset_x) * self.scale_x) as f32;
-            let py = ((self.offset_y - y) * self.scale_y) as f32;
-            (px, py)
-        }
+    struct PixmapCanvas<'a> {
+        pixmap: tiny_skia::Pixmap,
+        transform: &'a MapTransform,
     }
 
     pub(super) fn render(request: &WmsGetMapRequest, layers: &[RenderLayer]) -> Vec<u8> {
@@ -245,9 +228,14 @@ mod cpu {
         let transform = MapTransform::new(width, height, &bbox);
         let denom = scale_denominator(&bbox, width, &request.crs);
 
+        let mut canvas = PixmapCanvas {
+            pixmap,
+            transform: &transform,
+        };
         for layer in layers {
-            render_layer(&mut pixmap, layer, &transform, denom);
+            draw_layer(&mut canvas, layer, &transform, denom);
         }
+        let pixmap = canvas.pixmap;
 
         // png stores straight alpha and tiny-skia premultiplied
         let rgba: Vec<u8> = pixmap
@@ -261,98 +249,65 @@ mod cpu {
         encode_png(pixmap.width(), pixmap.height(), &rgba)
     }
 
-    fn render_layer(
-        pixmap: &mut tiny_skia::Pixmap,
-        layer: &RenderLayer,
-        transform: &MapTransform,
-        denom: f64,
-    ) {
-        if layer.style.feature_type_styles.is_empty() {
-            let default_fill = tiny_skia::Color::from_rgba8(100, 149, 237, 128);
-            let default_stroke = tiny_skia::Color::from_rgba8(0, 0, 0, 255);
-            for feature in &layer.features {
-                if let Some(geom) = &feature.geometry {
-                    render_feature_default(pixmap, geom, transform, default_fill, default_stroke);
-                }
-            }
-            return;
-        }
-
-        for rules in &layer.style.feature_type_styles {
-            for feature in &layer.features {
-                let Some(geom) = &feature.geometry else {
-                    continue;
-                };
-                let symbolizers = matching_rule_indices(feature, rules, denom)
-                    .into_iter()
-                    .flat_map(|index| &rules[index].symbolizers);
-                for symbolizer in symbolizers {
-                    render_feature(pixmap, feature, geom, symbolizer, transform);
-                }
-            }
-        }
+    fn solid_paint(color: tiny_skia::Color) -> tiny_skia::Paint<'static> {
+        let mut paint = tiny_skia::Paint {
+            anti_alias: true,
+            ..Default::default()
+        };
+        paint.set_color(color);
+        paint
     }
 
-    fn render_feature(
-        pixmap: &mut tiny_skia::Pixmap,
-        feature: &Feature,
-        geom: &Geometry,
-        symbolizer: &Symbolizer,
-        transform: &MapTransform,
-    ) {
-        match symbolizer {
-            Symbolizer::Point(ps) => {
-                let size = ps.graphic.size.unwrap_or(DEFAULT_POINT_SIZE) as f32;
-                let (fill, outline) = match &ps.graphic.mark {
-                    Some(mark) if mark.fill.is_some() || mark.stroke.is_some() => (
-                        mark.fill.as_ref().map(fill_color),
-                        mark.stroke.as_ref().map(outline),
-                    ),
-                    _ => (Some(tiny_skia::Color::from_rgba8(255, 0, 0, 255)), None),
-                };
-                render_points(pixmap, geom, transform, size, fill, outline);
-            }
-            Symbolizer::Line(ls) => {
-                render_lines(pixmap, geom, transform, outline(&ls.stroke));
-            }
-            Symbolizer::Polygon(ps) => {
-                let fill = ps.fill.as_ref().map(fill_color);
-                let outline = ps.stroke.as_ref().map(outline);
-                render_polygons(pixmap, geom, transform, fill, outline);
-            }
-            Symbolizer::Text(ts) => {
-                render_text(pixmap, feature, geom, ts, transform);
-            }
+    impl Canvas for PixmapCanvas<'_> {
+        fn fill(&mut self, path: &tiny_skia::Path, color: tiny_skia::Color) {
+            self.pixmap.fill_path(
+                path,
+                &solid_paint(color),
+                tiny_skia::FillRule::EvenOdd,
+                tiny_skia::Transform::identity(),
+                None,
+            );
         }
-    }
 
-    fn render_text(
-        pixmap: &mut tiny_skia::Pixmap,
-        feature: &Feature,
-        geom: &Geometry,
-        ts: &TextSymbolizer,
-        transform: &MapTransform,
-    ) {
-        let Some(text) = property_text(feature, &ts.label_property) else {
-            return;
-        };
-        if text.is_empty() {
-            return;
+        fn stroke(&mut self, path: &tiny_skia::Path, color: tiny_skia::Color, width: f32) {
+            let stroke = tiny_skia::Stroke {
+                width,
+                miter_limit: MITER_LIMIT,
+                line_cap: tiny_skia::LineCap::Butt,
+                line_join: tiny_skia::LineJoin::Miter,
+                dash: None,
+            };
+            self.pixmap.stroke_path(
+                path,
+                &solid_paint(color),
+                &stroke,
+                tiny_skia::Transform::identity(),
+                None,
+            );
         }
-        let Some((wx, wy)) = label_anchor(geom) else {
-            return;
-        };
-        let size = ts.font_size.unwrap_or(10.0) as f32;
-        if size <= 0.0 {
-            return;
+
+        fn draw_label(&mut self, feature: &Feature, ts: &TextSymbolizer) {
+            let Some(text) = property_text(feature, &ts.label_property) else {
+                return;
+            };
+            if text.is_empty() {
+                return;
+            }
+            let Some((wx, wy)) = feature.geometry.as_ref().and_then(label_anchor) else {
+                return;
+            };
+            let size = ts.font_size.unwrap_or(10.0) as f32;
+            if size <= 0.0 {
+                return;
+            }
+            let color = ts
+                .fill
+                .as_ref()
+                .map(fill_color)
+                .unwrap_or(tiny_skia::Color::BLACK);
+            let (px, py) = self.transform.world_to_pixel(wx, wy);
+            blit_label(&mut self.pixmap, &text, px, py, size, color);
         }
-        let color = ts
-            .fill
-            .as_ref()
-            .map(fill_color)
-            .unwrap_or(tiny_skia::Color::BLACK);
-        let (px, py) = transform.world_to_pixel(wx, wy);
-        blit_label(pixmap, &text, px, py, size, color);
     }
 
     fn label_anchor(geom: &Geometry) -> Option<(f64, f64)> {
@@ -467,206 +422,6 @@ mod cpu {
         }
     }
 
-    fn render_feature_default(
-        pixmap: &mut tiny_skia::Pixmap,
-        geom: &Geometry,
-        transform: &MapTransform,
-        fill: tiny_skia::Color,
-        stroke: tiny_skia::Color,
-    ) {
-        let outline = |width| Outline {
-            color: stroke,
-            width,
-        };
-        render_points(
-            pixmap,
-            geom,
-            transform,
-            UNSTYLED_POINT_SIZE,
-            Some(fill),
-            None,
-        );
-        render_lines(pixmap, geom, transform, outline(1.5));
-        render_polygons(pixmap, geom, transform, Some(fill), Some(outline(1.0)));
-    }
-
-    #[derive(Clone, Copy)]
-    struct Outline {
-        color: tiny_skia::Color,
-        width: f32,
-    }
-
-    fn paint_path(
-        pixmap: &mut tiny_skia::Pixmap,
-        path: &tiny_skia::Path,
-        fill: Option<tiny_skia::Color>,
-        outline: Option<Outline>,
-    ) {
-        let mut paint = tiny_skia::Paint {
-            anti_alias: true,
-            ..Default::default()
-        };
-        let identity = tiny_skia::Transform::identity();
-        if let Some(fill) = fill {
-            paint.set_color(fill);
-            pixmap.fill_path(path, &paint, tiny_skia::FillRule::EvenOdd, identity, None);
-        }
-        // tiny-skia draws a zero width stroke as a hairline
-        if let Some(outline) = outline.filter(|outline| outline.width > 0.0) {
-            paint.set_color(outline.color);
-            let stroke = tiny_skia::Stroke {
-                width: outline.width,
-                ..Default::default()
-            };
-            pixmap.stroke_path(path, &paint, &stroke, identity, None);
-        }
-    }
-
-    fn add_line(
-        builder: &mut tiny_skia::PathBuilder,
-        coordinates: &[[f64; 2]],
-        transform: &MapTransform,
-    ) {
-        for (index, [x, y]) in coordinates.iter().enumerate() {
-            let (px, py) = transform.world_to_pixel(*x, *y);
-            if index == 0 {
-                builder.move_to(px, py);
-            } else {
-                builder.line_to(px, py);
-            }
-        }
-    }
-
-    fn points(geom: &Geometry) -> Vec<[f64; 2]> {
-        match geom {
-            Geometry::Point { coordinates } => vec![*coordinates],
-            Geometry::MultiPoint { coordinates } => coordinates.clone(),
-            Geometry::GeometryCollection { geometries } => {
-                geometries.iter().flat_map(points).collect()
-            }
-            _ => Vec::new(),
-        }
-    }
-
-    fn render_points(
-        pixmap: &mut tiny_skia::Pixmap,
-        geom: &Geometry,
-        transform: &MapTransform,
-        size: f32,
-        fill: Option<tiny_skia::Color>,
-        outline: Option<Outline>,
-    ) {
-        for [x, y] in points(geom) {
-            let (px, py) = transform.world_to_pixel(x, y);
-            let mut builder = tiny_skia::PathBuilder::new();
-            builder.push_circle(px, py, size / 2.0);
-            if let Some(path) = builder.finish() {
-                paint_path(pixmap, &path, fill, outline);
-            }
-        }
-    }
-
-    fn lines(geom: &Geometry) -> Vec<&Vec<[f64; 2]>> {
-        match geom {
-            Geometry::LineString { coordinates } => vec![coordinates],
-            Geometry::MultiLineString { coordinates } => coordinates.iter().collect(),
-            Geometry::GeometryCollection { geometries } => {
-                geometries.iter().flat_map(lines).collect()
-            }
-            _ => Vec::new(),
-        }
-    }
-
-    fn render_lines(
-        pixmap: &mut tiny_skia::Pixmap,
-        geom: &Geometry,
-        transform: &MapTransform,
-        outline: Outline,
-    ) {
-        for line in lines(geom) {
-            if line.len() < 2 {
-                continue;
-            }
-            let mut builder = tiny_skia::PathBuilder::new();
-            add_line(&mut builder, line, transform);
-            if let Some(path) = builder.finish() {
-                paint_path(pixmap, &path, None, Some(outline));
-            }
-        }
-    }
-
-    fn polygons(geom: &Geometry) -> Vec<&Vec<Vec<[f64; 2]>>> {
-        match geom {
-            Geometry::Polygon { coordinates } => vec![coordinates],
-            Geometry::MultiPolygon { coordinates } => coordinates.iter().collect(),
-            Geometry::GeometryCollection { geometries } => {
-                geometries.iter().flat_map(polygons).collect()
-            }
-            _ => Vec::new(),
-        }
-    }
-
-    fn render_polygons(
-        pixmap: &mut tiny_skia::Pixmap,
-        geom: &Geometry,
-        transform: &MapTransform,
-        fill: Option<tiny_skia::Color>,
-        outline: Option<Outline>,
-    ) {
-        for rings in polygons(geom) {
-            if rings.first().is_none_or(|exterior| exterior.len() < 3) {
-                continue;
-            }
-            let mut builder = tiny_skia::PathBuilder::new();
-            for ring in rings {
-                add_line(&mut builder, ring, transform);
-                builder.close();
-            }
-            if let Some(path) = builder.finish() {
-                paint_path(pixmap, &path, fill, outline);
-            }
-        }
-    }
-
-    fn color_with_opacity(
-        color: Option<&str>,
-        opacity: Option<f64>,
-        default: tiny_skia::Color,
-    ) -> tiny_skia::Color {
-        let mut color = color.map_or(default, parse_color);
-        color.apply_opacity(opacity.unwrap_or(1.0) as f32);
-        color
-    }
-
-    fn fill_color(f: &Fill) -> tiny_skia::Color {
-        let default = tiny_skia::Color::from_rgba8(200, 200, 200, 128);
-        color_with_opacity(f.color.as_deref(), f.opacity, default)
-    }
-
-    fn outline(s: &Stroke) -> Outline {
-        Outline {
-            color: color_with_opacity(s.color.as_deref(), s.opacity, tiny_skia::Color::BLACK),
-            width: s.width.unwrap_or(DEFAULT_STROKE_WIDTH) as f32,
-        }
-    }
-
-    pub(super) fn parse_color(hex: &str) -> tiny_skia::Color {
-        let hex = hex.trim_start_matches('#');
-        if hex.len() >= 6 {
-            let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(0);
-            let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(0);
-            let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(0);
-            let a = if hex.len() == 8 {
-                u8::from_str_radix(&hex[6..8], 16).unwrap_or(255)
-            } else {
-                255
-            };
-            tiny_skia::Color::from_rgba8(r, g, b, a)
-        } else {
-            tiny_skia::Color::BLACK
-        }
-    }
-
     pub(super) fn encode_png(width: u32, height: u32, rgba_data: &[u8]) -> Vec<u8> {
         let mut buf = Vec::new();
         {
@@ -684,6 +439,7 @@ mod cpu {
 
 #[cfg(feature = "vello")]
 mod gpu {
+    use super::symbols::{Canvas, MapTransform, draw_layer, fill_color};
     use super::*;
     use std::collections::HashMap;
 
@@ -694,7 +450,7 @@ mod gpu {
         }
     }
 
-    fn try_render_gpu(
+    pub(super) fn try_render_gpu(
         request: &WmsGetMapRequest,
         layers: &[RenderLayer],
     ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -714,10 +470,15 @@ mod gpu {
         let builder = SceneBuilder::new(request.width, request.height, bbox)
             .with_font(LABEL_FONT.to_vec())
             .expect("bundled Caladea is a valid font");
-        let mut scene = vello::Scene::new();
+        let transform = MapTransform::new(request.width, request.height, &bbox_arr);
+        let mut canvas = SceneCanvas {
+            scene: vello::Scene::new(),
+            label_builder: builder,
+        };
         for layer in layers {
-            paint_gpu_layer(&builder, &mut scene, layer, scale_denom);
+            draw_layer(&mut canvas, layer, &transform, scale_denom);
         }
+        let scene = canvas.scene;
 
         let [red, green, blue, alpha] = request.background;
         let params = vello::RenderParams {
@@ -835,55 +596,85 @@ mod gpu {
         ))
     }
 
-    fn paint_gpu_layer(
-        builder: &jung_vello::SceneBuilder,
-        scene: &mut vello::Scene,
-        layer: &RenderLayer,
-        scale_denom: f64,
-    ) {
-        if layer.style.feature_type_styles.is_empty() {
-            use jung_style::Color;
-            let jung_layer = make_layer(
-                Some(Color::rgba(100, 149, 237, 128)),
-                Some(Color::rgba(0, 0, 0, 255)),
-                Some(1.0),
-                Some(4.0),
+    struct SceneCanvas {
+        scene: vello::Scene,
+        label_builder: jung_vello::SceneBuilder,
+    }
+
+    impl Canvas for SceneCanvas {
+        fn fill(&mut self, path: &tiny_skia::Path, color: tiny_skia::Color) {
+            self.scene.fill(
+                vello::peniko::Fill::EvenOdd,
+                vello::kurbo::Affine::IDENTITY,
+                vello_color(color),
+                None,
+                &vello_path(path),
             );
-            let jung_features = convert_features(&layer.features);
-            let part = builder.build_layer(&jung_layer, &jung_features);
-            scene.append(&part, None);
-            return;
         }
 
-        for rules in &layer.style.feature_type_styles {
-            paint_gpu_rules(builder, scene, rules, &layer.features, scale_denom);
+        fn stroke(&mut self, path: &tiny_skia::Path, color: tiny_skia::Color, width: f32) {
+            let stroke = vello::kurbo::Stroke::new(f64::from(width))
+                .with_caps(vello::kurbo::Cap::Butt)
+                .with_join(vello::kurbo::Join::Miter)
+                .with_miter_limit(f64::from(MITER_LIMIT));
+            self.scene.stroke(
+                &stroke,
+                vello::kurbo::Affine::IDENTITY,
+                vello_color(color),
+                None,
+                &vello_path(path),
+            );
+        }
+
+        fn draw_label(&mut self, feature: &Feature, label: &TextSymbolizer) {
+            use jung_style::StyleValue;
+
+            let color = label
+                .fill
+                .as_ref()
+                .map_or(tiny_skia::Color::BLACK, fill_color)
+                .to_color_u8();
+            let layer = jung_style::Layer {
+                // jung-vello draws a black dot or line under the label when the layer has no fill
+                fill_color: Some(StyleValue::Literal(jung_style::Color::rgba(0, 0, 0, 0))),
+                text_field: Some(StyleValue::Literal(format!("{{{}}}", label.label_property))),
+                font_size: Some(StyleValue::Literal(label.font_size.unwrap_or(10.0) as f32)),
+                font_family: label.font_family.clone(),
+                text_color: Some(StyleValue::Literal(jung_style::Color::rgba(
+                    color.red(),
+                    color.green(),
+                    color.blue(),
+                    color.alpha(),
+                ))),
+                ..Default::default()
+            };
+            let part = self
+                .label_builder
+                .build_layer(&layer, &convert_features([feature]));
+            self.scene.append(&part, None);
         }
     }
 
-    fn paint_gpu_rules(
-        builder: &jung_vello::SceneBuilder,
-        scene: &mut vello::Scene,
-        rules: &[Rule],
-        features: &[Feature],
-        scale_denom: f64,
-    ) {
-        let mut buckets: Vec<Vec<&Feature>> = vec![Vec::new(); rules.len()];
-        for feature in features {
-            for index in matching_rule_indices(feature, rules, scale_denom) {
-                buckets[index].push(feature);
-            }
-        }
-        for (rule, feats) in rules.iter().zip(buckets) {
-            if feats.is_empty() {
-                continue;
-            }
-            let jung_features = convert_features(feats);
-            for symbolizer in &rule.symbolizers {
-                let jung_layer = jung_layer_for_symbolizer(symbolizer);
-                let part = builder.build_layer(&jung_layer, &jung_features);
-                scene.append(&part, None);
-            }
-        }
+    fn vello_color(color: tiny_skia::Color) -> vello::peniko::Color {
+        vello::peniko::Color::new([color.red(), color.green(), color.blue(), color.alpha()])
+    }
+
+    fn vello_path(path: &tiny_skia::Path) -> vello::kurbo::BezPath {
+        use tiny_skia::PathSegment;
+        use vello::kurbo::{PathEl, Point};
+
+        let point = |point: tiny_skia::Point| Point::new(f64::from(point.x), f64::from(point.y));
+        path.segments()
+            .map(|segment| match segment {
+                PathSegment::MoveTo(end) => PathEl::MoveTo(point(end)),
+                PathSegment::LineTo(end) => PathEl::LineTo(point(end)),
+                PathSegment::QuadTo(control, end) => PathEl::QuadTo(point(control), point(end)),
+                PathSegment::CubicTo(first, second, end) => {
+                    PathEl::CurveTo(point(first), point(second), point(end))
+                }
+                PathSegment::Close => PathEl::ClosePath,
+            })
+            .collect()
     }
 
     /// Convert fenestra OGC features to jung-core geometry features.
@@ -976,116 +767,13 @@ mod gpu {
         }
         map
     }
-
-    fn jung_layer_for_symbolizer(sym: &Symbolizer) -> jung_style::Layer {
-        use jung_style::{Color, StyleValue};
-
-        match sym {
-            Symbolizer::Point(ps) => {
-                let size = ps.graphic.size.unwrap_or(8.0);
-                let color = match &ps.graphic.mark {
-                    Some(mark) if mark.fill.is_some() || mark.stroke.is_some() => mark
-                        .fill
-                        .as_ref()
-                        .map_or(Color::rgba(0, 0, 0, 0), jung_fill_color),
-                    _ => Color::rgba(255, 0, 0, 255),
-                };
-                make_layer(Some(color), None, None, Some(size as f32 / 2.0))
-            }
-            Symbolizer::Line(ls) => {
-                let width = ls.stroke.width.unwrap_or(1.0) as f32;
-                make_layer(None, Some(jung_stroke_color(&ls.stroke)), Some(width), None)
-            }
-            Symbolizer::Polygon(ps) => {
-                let width = ps.stroke.as_ref().and_then(|s| s.width).unwrap_or(1.0) as f32;
-                make_layer(
-                    ps.fill.as_ref().map(jung_fill_color),
-                    ps.stroke.as_ref().map(jung_stroke_color),
-                    Some(width),
-                    None,
-                )
-            }
-            Symbolizer::Text(ts) => {
-                let color = ts
-                    .fill
-                    .as_ref()
-                    .map_or(Color::rgba(0, 0, 0, 255), jung_fill_color);
-                let mut layer = make_layer(None, None, None, None);
-                layer.text_field = Some(StyleValue::Literal(format!("{{{}}}", ts.label_property)));
-                layer.font_size = Some(StyleValue::Literal(ts.font_size.unwrap_or(10.0) as f32));
-                layer.font_family = ts.font_family.clone();
-                layer.text_color = Some(StyleValue::Literal(color));
-                layer
-            }
-        }
-    }
-
-    fn make_layer(
-        fill: Option<jung_style::Color>,
-        stroke: Option<jung_style::Color>,
-        stroke_width: Option<f32>,
-        point_radius: Option<f32>,
-    ) -> jung_style::Layer {
-        use jung_style::StyleValue;
-
-        jung_style::Layer {
-            fill_color: fill.map(StyleValue::Literal),
-            stroke_color: stroke.map(StyleValue::Literal),
-            stroke_width: stroke_width.map(StyleValue::Literal),
-            point_radius: point_radius.map(StyleValue::Literal),
-            ..Default::default()
-        }
-    }
-
-    fn jung_color_with_opacity(
-        color: Option<&str>,
-        opacity: Option<f64>,
-        default: jung_style::Color,
-    ) -> jung_style::Color {
-        let mut color = color.map_or(default, parse_hex_to_jung_color);
-        let opacity = opacity.unwrap_or(1.0).clamp(0.0, 1.0);
-        color.a = (f64::from(color.a) * opacity).round() as u8;
-        color
-    }
-
-    fn jung_fill_color(fill: &Fill) -> jung_style::Color {
-        let default = jung_style::Color::rgba(200, 200, 200, 128);
-        jung_color_with_opacity(fill.color.as_deref(), fill.opacity, default)
-    }
-
-    fn jung_stroke_color(stroke: &Stroke) -> jung_style::Color {
-        let default = jung_style::Color::rgba(0, 0, 0, 255);
-        jung_color_with_opacity(stroke.color.as_deref(), stroke.opacity, default)
-    }
-
-    fn parse_hex_to_jung_color(hex: &str) -> jung_style::Color {
-        let hex = hex.trim_start_matches('#');
-        if hex.len() >= 6 {
-            let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(0);
-            let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(0);
-            let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(0);
-            let a = if hex.len() == 8 {
-                u8::from_str_radix(&hex[6..8], 16).unwrap_or(255)
-            } else {
-                255
-            };
-            jung_style::Color { r, g, b, a }
-        } else {
-            jung_style::Color {
-                r: 0,
-                g: 0,
-                b: 0,
-                a: 255,
-            }
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::crs::EPSG_3857;
-    use crate::ogcapi::Feature;
+    use crate::sld::Fill;
     use crate::wms::{TRANSPARENT_BACKGROUND, WHITE_BACKGROUND};
 
     #[test]
@@ -1134,9 +822,9 @@ mod tests {
 
     #[test]
     fn test_parse_color() {
-        let c = cpu::parse_color("#ff0000");
+        let c = symbols::parse_color("#ff0000");
         assert_eq!(c, tiny_skia::Color::from_rgba8(255, 0, 0, 255));
-        let c2 = cpu::parse_color("#00ff0080");
+        let c2 = symbols::parse_color("#00ff0080");
         assert_eq!(c2, tiny_skia::Color::from_rgba8(0, 255, 0, 128));
     }
 
@@ -1201,6 +889,7 @@ mod tests {
                     width: Some(0.0),
                     opacity: None,
                     dash_array: None,
+                    dash_offset: None,
                 }),
             })],
         }
@@ -1506,6 +1195,7 @@ mod tests {
                 width: Some(width),
                 opacity: None,
                 dash_array: None,
+                dash_offset: None,
             },
         })
     }
@@ -1598,7 +1288,11 @@ mod tests {
         );
     }
 
-    fn render_sld(geometry: Geometry, rules: &str, background: [u8; 4]) -> Vec<u8> {
+    fn sld_map(
+        geometry: Geometry,
+        rules: &str,
+        background: [u8; 4],
+    ) -> (WmsGetMapRequest, RenderLayer) {
         let sld = crate::sld::parse_sld(&format!(
             "<StyledLayerDescriptor><NamedLayer><UserStyle>{rules}</UserStyle></NamedLayer>\
              </StyledLayerDescriptor>"
@@ -1615,7 +1309,31 @@ mod tests {
             )],
             style: sld.named_layers[0].styles[0].clone(),
         };
+        (request, layer)
+    }
+
+    fn render_sld(geometry: Geometry, rules: &str, background: [u8; 4]) -> Vec<u8> {
+        let (request, layer) = sld_map(geometry, rules, background);
         render_map_with_backend(&request, &[layer], Backend::Cpu)
+    }
+
+    fn assert_pixels(geometry: Geometry, rules: &str, expected: &[(u32, u32, [u8; 4])]) {
+        let (request, layer) = sld_map(geometry, rules, WHITE_BACKGROUND);
+        let layers = [layer];
+        let images = [
+            ("cpu", cpu::render(&request, &layers)),
+            #[cfg(feature = "vello")]
+            ("gpu", gpu::try_render_gpu(&request, &layers).unwrap()),
+        ];
+        for (backend, png) in &images {
+            for (x, y, color) in expected {
+                assert_eq!(
+                    rgba_at(png, *x, *y),
+                    *color,
+                    "{backend} pixel {x},{y} of {rules}"
+                );
+            }
+        }
     }
 
     fn polygon_rule(filter: &str, fill: &str) -> String {
@@ -1777,5 +1495,209 @@ mod tests {
         assert_eq!(rgba_at(&png, 25, 75), [255, 0, 0, 255]);
         assert_eq!(rgba_at(&png, 75, 25), [255, 0, 0, 255]);
         assert_eq!(rgba_at(&png, 50, 50), WHITE_PIXEL);
+    }
+
+    const RED_PIXEL: [u8; 4] = [255, 0, 0, 255];
+    const BLUE_PIXEL: [u8; 4] = [0, 0, 255, 255];
+
+    fn blue_stroke(parameters: &[(&str, &str)]) -> String {
+        let parameters: String = [("stroke", "#0000FF"), ("stroke-width", "4")]
+            .iter()
+            .chain(parameters)
+            .map(|(name, value)| format!("<CssParameter name=\"{name}\">{value}</CssParameter>"))
+            .collect();
+        format!("<Stroke>{parameters}</Stroke>")
+    }
+
+    fn line_with(parameters: &[(&str, &str)]) -> String {
+        format!(
+            "<Rule><LineSymbolizer>{}</LineSymbolizer></Rule>",
+            blue_stroke(parameters)
+        )
+    }
+
+    fn point_with(graphic: &str) -> String {
+        format!("<Rule><PointSymbolizer><Graphic>{graphic}</Graphic></PointSymbolizer></Rule>")
+    }
+
+    fn center() -> Geometry {
+        Geometry::Point {
+            coordinates: [5.0, 5.0],
+        }
+    }
+
+    #[test]
+    fn dashes_continue_through_a_vertex() {
+        let line = Geometry::LineString {
+            coordinates: vec![[1.0, 5.0], [4.5, 5.0], [4.5, 1.0]],
+        };
+        assert_pixels(
+            line,
+            &line_with(&[("stroke-dasharray", "10 10")]),
+            &[
+                (15, 50, BLUE_PIXEL),
+                (25, 50, WHITE_PIXEL),
+                (35, 50, BLUE_PIXEL),
+                (45, 52, WHITE_PIXEL),
+                (45, 60, BLUE_PIXEL),
+                (45, 70, WHITE_PIXEL),
+                (45, 80, BLUE_PIXEL),
+            ],
+        );
+    }
+
+    #[test]
+    fn dash_patterns_follow_the_specification() {
+        for (pattern, offset, at_5, at_15, at_25) in [
+            ("10,10", "10", WHITE_PIXEL, BLUE_PIXEL, WHITE_PIXEL),
+            ("10 10", "-10", WHITE_PIXEL, BLUE_PIXEL, WHITE_PIXEL),
+            ("10", "0", BLUE_PIXEL, WHITE_PIXEL, BLUE_PIXEL),
+            ("10 10 20", "0", BLUE_PIXEL, WHITE_PIXEL, BLUE_PIXEL),
+            ("0 0", "0", BLUE_PIXEL, BLUE_PIXEL, BLUE_PIXEL),
+            ("0.001 0.001", "0", BLUE_PIXEL, BLUE_PIXEL, BLUE_PIXEL),
+        ] {
+            let line = Geometry::LineString {
+                coordinates: vec![[0.0, 5.0], [10.0, 5.0]],
+            };
+            assert_pixels(
+                line,
+                &line_with(&[("stroke-dasharray", pattern), ("stroke-dashoffset", offset)]),
+                &[(5, 50, at_5), (15, 50, at_15), (25, 50, at_25)],
+            );
+        }
+    }
+
+    #[test]
+    fn dashes_of_a_line_starting_far_outside_the_image_are_drawn() {
+        let line = Geometry::LineString {
+            coordinates: vec![[-1.0e7, 5.0], [1.0e7, 5.0]],
+        };
+        assert_pixels(
+            line,
+            &line_with(&[("stroke-dasharray", "10 10")]),
+            &[
+                (5, 50, BLUE_PIXEL),
+                (15, 50, WHITE_PIXEL),
+                (85, 50, BLUE_PIXEL),
+                (95, 50, WHITE_PIXEL),
+            ],
+        );
+    }
+
+    #[test]
+    fn polygon_outlines_are_dashed_and_the_fill_is_whole() {
+        let rules = format!(
+            "<Rule><PolygonSymbolizer><Fill><CssParameter name=\"fill\">#FF0000</CssParameter>\
+             </Fill>{}</PolygonSymbolizer></Rule>",
+            blue_stroke(&[("stroke-dasharray", "20 20")])
+        );
+        assert_pixels(
+            square(2.0, 2.0, 8.0, 8.0),
+            &rules,
+            &[
+                (30, 80, BLUE_PIXEL),
+                (50, 78, RED_PIXEL),
+                (50, 81, WHITE_PIXEL),
+                (70, 80, BLUE_PIXEL),
+                (78, 70, RED_PIXEL),
+                (80, 50, BLUE_PIXEL),
+                (50, 50, RED_PIXEL),
+            ],
+        );
+    }
+
+    #[test]
+    fn mark_outlines_are_dashed() {
+        let mark = format!(
+            "<Mark>{}</Mark><Size>40</Size>",
+            blue_stroke(&[("stroke-dasharray", "10 10")])
+        );
+        assert_pixels(
+            center(),
+            &point_with(&mark),
+            &[
+                (35, 70, BLUE_PIXEL),
+                (45, 70, WHITE_PIXEL),
+                (55, 70, BLUE_PIXEL),
+                (50, 50, WHITE_PIXEL),
+            ],
+        );
+    }
+
+    #[test]
+    fn marks_have_the_shape_of_their_well_known_name() {
+        for (name, inside, outside) in [
+            ("square", [(15, 15), (85, 85)], [(5, 50), (50, 95)]),
+            ("circle", [(50, 15), (85, 50)], [(15, 15), (85, 85)]),
+            ("triangle", [(50, 40), (25, 87)], [(25, 40), (50, 20)]),
+            ("star", [(50, 20), (20, 46)], [(15, 15), (50, 85)]),
+            ("cross", [(50, 15), (15, 50)], [(25, 25), (75, 75)]),
+            ("x", [(25, 25), (75, 75)], [(50, 20), (20, 50)]),
+        ] {
+            let mark = format!(
+                "<Mark><WellKnownName>{name}</WellKnownName><Fill>\
+                 <CssParameter name=\"fill\">#FF0000</CssParameter></Fill></Mark><Size>80</Size>"
+            );
+            let expected = [
+                inside.map(|(x, y)| (x, y, RED_PIXEL)),
+                outside.map(|(x, y)| (x, y, WHITE_PIXEL)),
+            ];
+            assert_pixels(center(), &point_with(&mark), expected.as_flattened());
+        }
+    }
+
+    #[test]
+    fn a_mark_without_a_name_is_a_square() {
+        for graphic in ["<Mark/><Size>80</Size>", "<Size>80</Size>"] {
+            assert_pixels(
+                center(),
+                &point_with(graphic),
+                &[(15, 15, RED_PIXEL), (85, 85, RED_PIXEL)],
+            );
+        }
+    }
+
+    #[test]
+    fn rotation_is_clockwise_in_degrees() {
+        for (degrees, base_corner, opposite) in
+            [("90", (13, 25), (87, 25)), ("-90", (87, 25), (13, 25))]
+        {
+            let graphic = format!(
+                "<Mark><WellKnownName>triangle</WellKnownName></Mark><Size>80</Size>\
+                 <Rotation>{degrees}</Rotation>"
+            );
+            assert_pixels(
+                center(),
+                &point_with(&graphic),
+                &[
+                    (base_corner.0, base_corner.1, RED_PIXEL),
+                    (opposite.0, opposite.1, WHITE_PIXEL),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn the_corner_of_a_rotated_mark_is_inside_the_overhang() {
+        let graphic = "<Mark/><Size>20</Size><Rotation>45</Rotation>";
+        let (_, layer) = sld_map(center(), &point_with(graphic), WHITE_BACKGROUND);
+        let overhang = symbol_overhang_pixels(&layer.style);
+        assert!(overhang >= 14.14, "{overhang}");
+    }
+
+    #[cfg(feature = "vello")]
+    #[test]
+    fn labels_have_no_dot_or_line_under_them() {
+        let line = Geometry::LineString {
+            coordinates: vec![[1.0, 5.0], [9.0, 5.0]],
+        };
+        let rules = "<Rule><TextSymbolizer><Label><PropertyName>type</PropertyName></Label>\
+                     <Fill><CssParameter name=\"fill\">#FF0000</CssParameter></Fill>\
+                     </TextSymbolizer></Rule>";
+        for geometry in [center(), line] {
+            let (request, layer) = sld_map(geometry, rules, WHITE_BACKGROUND);
+            let png = gpu::try_render_gpu(&request, &[layer]).unwrap();
+            assert!(!png_has_rgba(&png, [0, 0, 0, 255]));
+        }
     }
 }

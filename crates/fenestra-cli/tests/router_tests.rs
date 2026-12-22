@@ -266,6 +266,9 @@ async fn wms_getmap_refuses_a_style_it_cannot_read() {
         "<StyledLayerDescriptor><NamedLayer><UserStyle><Rule><PointSymbolizer><Graphic>\
          <Size>big</Size></Graphic></PointSymbolizer></Rule></UserStyle></NamedLayer>\
          </StyledLayerDescriptor>",
+        "<StyledLayerDescriptor><NamedLayer><UserStyle><Rule><PointSymbolizer><Graphic>\
+         <Mark><WellKnownName>hexagon</WellKnownName></Mark></Graphic></PointSymbolizer></Rule>\
+         </UserStyle></NamedLayer></StyledLayerDescriptor>",
     ] {
         let (status, body) = get(&format!(
             "/wms?request=GetMap&layers=monaco_pois&crs=EPSG:4326&bbox=0,0,1,1&sld_body={}",

@@ -119,10 +119,21 @@ pub struct Graphic {
     pub rotation: Option<f64>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WellKnownName {
+    #[default]
+    Square,
+    Circle,
+    Triangle,
+    Star,
+    Cross,
+    X,
+}
+
 /// A well-known mark shape.
 #[derive(Debug, Clone)]
 pub struct Mark {
-    pub well_known_name: String,
+    pub well_known_name: WellKnownName,
     pub fill: Option<Fill>,
     pub stroke: Option<Stroke>,
 }
@@ -141,6 +152,7 @@ pub struct Stroke {
     pub width: Option<f64>,
     pub opacity: Option<f64>,
     pub dash_array: Option<Vec<f64>>,
+    pub dash_offset: Option<f64>,
 }
 
 #[derive(Default)]
@@ -374,11 +386,36 @@ fn parse_point_symbolizer(symbolizer: &Element) -> Result<PointSymbolizer, Error
     Ok(PointSymbolizer { graphic })
 }
 
+const WELL_KNOWN_NAMES: [(&str, WellKnownName); 6] = [
+    ("square", WellKnownName::Square),
+    ("circle", WellKnownName::Circle),
+    ("triangle", WellKnownName::Triangle),
+    ("star", WellKnownName::Star),
+    ("cross", WellKnownName::Cross),
+    ("x", WellKnownName::X),
+];
+
+fn parse_well_known_name(element: &Element) -> Result<WellKnownName, Error> {
+    let text = literal_text(element, "WellKnownName")?;
+    WELL_KNOWN_NAMES
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(&text))
+        .map(|(_, well_known_name)| *well_known_name)
+        .ok_or_else(|| {
+            let known = WELL_KNOWN_NAMES.map(|(name, _)| name).join(", ");
+            Error::InvalidRequest(format!(
+                "WellKnownName in the SLD must be one of {known}, got {text}"
+            ))
+        })
+}
+
 fn parse_mark(mark: &Element) -> Result<Mark, Error> {
     Ok(Mark {
         well_known_name: mark
-            .child_text("WellKnownName")
-            .unwrap_or_else(|| "square".into()),
+            .child("WellKnownName")
+            .map(parse_well_known_name)
+            .transpose()?
+            .unwrap_or_default(),
         fill: parse_fill(mark)?,
         stroke: parse_stroke(mark)?,
     })
@@ -390,6 +427,7 @@ fn parse_line_symbolizer(symbolizer: &Element) -> Result<LineSymbolizer, Error> 
         width: Some(1.0),
         opacity: None,
         dash_array: None,
+        dash_offset: None,
     });
     Ok(LineSymbolizer { stroke })
 }
@@ -433,7 +471,7 @@ fn parse_stroke(symbolizer: &Element) -> Result<Option<Stroke>, Error> {
             dashes
                 .split(|character: char| character == ',' || character.is_whitespace())
                 .filter(|dash| !dash.is_empty())
-                .map(|dash| parse_number("stroke-dasharray", dash))
+                .map(parse_dash_length)
                 .collect::<Result<Vec<f64>, Error>>()
         })
         .transpose()?;
@@ -442,7 +480,18 @@ fn parse_stroke(symbolizer: &Element) -> Result<Option<Stroke>, Error> {
         width: parameter_number(stroke, "stroke-width")?,
         opacity: parameter_number(stroke, "stroke-opacity")?,
         dash_array,
+        dash_offset: parameter_number(stroke, "stroke-dashoffset")?,
     }))
+}
+
+fn parse_dash_length(text: &str) -> Result<f64, Error> {
+    let length = parse_number("stroke-dasharray", text)?;
+    if length < 0.0 {
+        return Err(Error::InvalidRequest(format!(
+            "stroke-dasharray in the SLD must not be negative, got {text}"
+        )));
+    }
+    Ok(length)
 }
 
 fn literal_text(element: &Element, name: &str) -> Result<String, Error> {
@@ -569,7 +618,7 @@ mod tests {
         if let Symbolizer::Point(ref ps) = rule.symbolizers[0] {
             assert_eq!(ps.graphic.size, Some(12.0));
             let mark = ps.graphic.mark.as_ref().unwrap();
-            assert_eq!(mark.well_known_name, "circle");
+            assert_eq!(mark.well_known_name, WellKnownName::Circle);
             assert_eq!(
                 mark.fill.as_ref().unwrap().color.as_deref(),
                 Some("#0000FF")
@@ -868,6 +917,36 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_mark_name_is_an_error() {
+        let point = |name: &str| {
+            format!(
+                "<Rule><PointSymbolizer><Graphic><Mark>{name}</Mark></Graphic></PointSymbolizer>\
+                 </Rule>"
+            )
+        };
+        for name in ["hexagon", "", "ttf://Webdings#0x0064"] {
+            let rule = point(&format!("<WellKnownName>{name}</WellKnownName>"));
+            assert!(
+                matches!(first_style(&rule), Err(Error::InvalidRequest(_))),
+                "{name}"
+            );
+        }
+        for (name, expected) in [
+            ("", WellKnownName::Square),
+            ("<WellKnownName>X</WellKnownName>", WellKnownName::X),
+        ] {
+            let style = first_style(&point(name)).unwrap();
+            let Symbolizer::Point(point) = &style.feature_type_styles[0][0].symbolizers[0] else {
+                panic!("expected point symbolizer");
+            };
+            assert_eq!(
+                point.graphic.mark.as_ref().unwrap().well_known_name,
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn values_that_are_not_numbers_are_errors() {
         for rule in [
             "<MinScaleDenominator>1:5000</MinScaleDenominator>",
@@ -875,6 +954,10 @@ mod tests {
              </PolygonSymbolizer>",
             "<LineSymbolizer><Stroke><CssParameter name=\"stroke-width\"><PropertyName>lanes\
              </PropertyName></CssParameter></Stroke></LineSymbolizer>",
+            "<LineSymbolizer><Stroke><CssParameter name=\"stroke-dasharray\">4 -2</CssParameter>\
+             </Stroke></LineSymbolizer>",
+            "<LineSymbolizer><Stroke><CssParameter name=\"stroke-dashoffset\">half</CssParameter>\
+             </Stroke></LineSymbolizer>",
         ] {
             assert!(
                 matches!(

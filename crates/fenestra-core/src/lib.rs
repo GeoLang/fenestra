@@ -31,7 +31,7 @@ pub use ogcapi::{
 pub use sld::{
     ComparisonOp, Fill, Filter, Graphic, LineSymbolizer, Mark, NamedLayer, PointSymbolizer,
     PolygonSymbolizer, Rule, Stroke, Style, StyledLayerDescriptor, Symbolizer, TextSymbolizer,
-    parse_sld,
+    WellKnownName, parse_sld,
 };
 pub use symbology::{
     Category, Symbology, SymbologyConversion, SymbologyRule, Unsupported, sld_to_symbology,

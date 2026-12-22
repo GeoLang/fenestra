@@ -13,6 +13,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- 2026-12-21: SLD dash patterns, mark shapes and mark rotation are drawn, where
+  every line was solid and every mark a circle. An unknown `WellKnownName` or a
+  negative dash length answers 400, and a mark without a name is a square.
 - 2026-12-17: layers with more than 10,000 features are served whole. Maps,
   tiles, WFS, items and layer extents used the first 10,000 by id, and
   `numberMatched` was 10000. Needs a Ptolemy from 2026-12-17 or later.
