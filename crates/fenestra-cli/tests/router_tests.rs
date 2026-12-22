@@ -1155,3 +1155,15 @@ async fn sld_symbology_selects_a_layer_and_style_by_name() {
     let (status, _) = post_sld("/sld/symbology?layer=missing", CATEGORIZED_SLD).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn a_served_map_is_counted_in_the_metrics() {
+    fenestra_cli::metrics::install();
+    get("/wms?SERVICE=WMS&REQUEST=GetCapabilities").await;
+
+    let (status, body) = get("/metrics").await;
+
+    assert_eq!(status, StatusCode::OK);
+    let metrics = String::from_utf8(body.to_vec()).unwrap();
+    assert!(metrics.contains("fenestra_wms_requests"), "{metrics}");
+}
