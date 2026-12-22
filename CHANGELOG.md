@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- 2026-12-22: private Ptolemy datasets are served to callers who may read them,
+  over WMS, WFS, WMTS, OGC API Features and MVT. The JWT or API key of a request
+  is sent on to Ptolemy, as a bearer token or as the password of HTTP Basic. An
+  `Authorization` header with a bad credential answers 401, on public data too.
+
 ## [0.3.0] - 2026-12-22
 
 ### Security

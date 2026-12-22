@@ -248,7 +248,7 @@ const OPERATIONS: &[Operation] = &[
         summary: "Feature collections",
         parameters: &[],
         request_body: None,
-        response: "Every collection the source offers",
+        response: "Every collection the caller may read",
         response_media_type: JSON,
     },
     Operation {
@@ -321,6 +321,7 @@ pub fn openapi_document(base_url: &str) -> Value {
                     "description": operation.response,
                     "content": {operation.response_media_type: {}},
                 },
+                "401": {"description": "The credential in the Authorization header is not valid"},
             },
         });
         if let Some(media_type) = operation.request_body {
@@ -342,6 +343,19 @@ pub fn openapi_document(base_url: &str) -> Value {
             "version": env!("CARGO_PKG_VERSION"),
         },
         "servers": [{"url": base_url}],
+        "security": [{}, {"bearer": []}, {"basic": []}],
+        "components": {"securitySchemes": {
+            "bearer": {
+                "type": "http",
+                "scheme": "bearer",
+                "description": "A platform JWT or a Ptolemy API key",
+            },
+            "basic": {
+                "type": "http",
+                "scheme": "basic",
+                "description": "Any user name, with the JWT or API key as the password",
+            },
+        }},
         "paths": Value::Object(paths),
     })
 }

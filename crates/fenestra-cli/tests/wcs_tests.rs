@@ -3,6 +3,7 @@
 use async_trait::async_trait;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
+use fenestra_cli::caller::Caller;
 use fenestra_cli::coverage::CoverageCatalog;
 use fenestra_cli::source::{Collection, FeatureQuery, FeatureSource, SourceError};
 use fenestra_cli::{AppState, build_router};
@@ -15,12 +16,17 @@ struct EmptySource;
 
 #[async_trait]
 impl FeatureSource for EmptySource {
-    async fn collections(&self) -> Result<Vec<Collection>, SourceError> {
+    async fn accepts_token_of(&self, _caller: &Caller) -> Result<bool, SourceError> {
+        Ok(true)
+    }
+
+    async fn collections(&self, _caller: &Caller) -> Result<Vec<Collection>, SourceError> {
         Ok(Vec::new())
     }
 
     async fn features(
         &self,
+        _caller: &Caller,
         layer: &str,
         _query: &FeatureQuery,
     ) -> Result<Vec<Feature>, SourceError> {

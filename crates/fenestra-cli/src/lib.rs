@@ -1,5 +1,6 @@
 //! Fenestra HTTP server: router assembly and shared state.
 
+pub mod caller;
 pub mod coverage;
 pub mod handlers;
 pub mod metrics;
@@ -42,11 +43,12 @@ async fn readiness() -> &'static str {
 
 /// Build the full OGC services router.
 pub fn build_router(state: AppState) -> Router {
-    Router::new()
+    let probes = Router::new()
         .route("/health", get(health))
         .route("/healthz", get(liveness))
         .route("/readyz", get(readiness))
-        .route("/metrics", get(metrics::metrics_handler))
+        .route("/metrics", get(metrics::metrics_handler));
+    Router::new()
         .route("/wms", get(handlers::wms))
         .route("/wcs", get(handlers::wcs))
         .route("/wfs", get(handlers::wfs))
@@ -70,7 +72,11 @@ pub fn build_router(state: AppState) -> Router {
             get(handlers::collection_tile),
         )
         .route("/sld/symbology", post(handlers::sld_symbology))
-        .with_state(state)
+        .with_state(state.clone())
+        .layer(middleware::from_fn_with_state(
+            state,
+            caller::refuse_bad_token,
+        ))
         .layer(middleware::from_fn_with_state(
             platform_auth::TokenGate::new(std::env::var_os("FENESTRA_JWT_SECRET").map(|secret| {
                 let secret = secret
@@ -82,6 +88,8 @@ pub fn build_router(state: AppState) -> Router {
             })),
             platform_auth::auth_middleware,
         ))
+        .layer(middleware::from_fn(caller::read_caller))
+        .merge(probes)
         .layer(TraceLayer::new_for_http())
         .layer(CorsLayer::permissive())
 }

@@ -3,6 +3,7 @@
 use async_trait::async_trait;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
+use fenestra_cli::caller::Caller;
 use fenestra_cli::source::{Collection, FeatureQuery, FeatureSource, SourceError};
 use fenestra_cli::{AppState, build_router};
 use fenestra_core::{Feature, Geometry};
@@ -55,12 +56,17 @@ impl MemSource {
 
 #[async_trait]
 impl FeatureSource for MemSource {
-    async fn collections(&self) -> Result<Vec<Collection>, SourceError> {
+    async fn accepts_token_of(&self, _caller: &Caller) -> Result<bool, SourceError> {
+        Ok(true)
+    }
+
+    async fn collections(&self, _caller: &Caller) -> Result<Vec<Collection>, SourceError> {
         Ok(self.collections.clone())
     }
 
     async fn features(
         &self,
+        _caller: &Caller,
         layer: &str,
         query: &FeatureQuery,
     ) -> Result<Vec<Feature>, SourceError> {
@@ -94,7 +100,11 @@ struct UnreachableSource {
 
 #[async_trait]
 impl FeatureSource for UnreachableSource {
-    async fn collections(&self) -> Result<Vec<Collection>, SourceError> {
+    async fn accepts_token_of(&self, _caller: &Caller) -> Result<bool, SourceError> {
+        Ok(true)
+    }
+
+    async fn collections(&self, _caller: &Caller) -> Result<Vec<Collection>, SourceError> {
         if self.collections.is_empty() {
             return Err(SourceError::Upstream("connection refused".into()));
         }
@@ -103,6 +113,7 @@ impl FeatureSource for UnreachableSource {
 
     async fn features(
         &self,
+        _caller: &Caller,
         _layer: &str,
         _query: &FeatureQuery,
     ) -> Result<Vec<Feature>, SourceError> {
@@ -664,6 +675,12 @@ async fn ogc_api_describes_every_registered_route() {
     assert_eq!(paths.len(), REGISTERED_ROUTES.len(), "described: {paths:?}");
     assert!(paths["/ogc/collections/{id}/items"]["get"]["responses"]["200"].is_object());
     assert!(paths["/sld/symbology"]["post"]["requestBody"].is_object());
+    for scheme in ["bearer", "basic"] {
+        assert_eq!(
+            json["components"]["securitySchemes"][scheme]["scheme"],
+            scheme
+        );
+    }
 }
 
 /// The document links the landing page calls `service-desc`.

@@ -22,18 +22,35 @@ OGC services gateway for the GeoLang GIS stack, the GeoLang counterpart to GeoSe
 
 Fenestra is not tuned for production. Every WMS request, WMTS tile, GetFeature and capabilities document re-fetches its features from Ptolemy with no cache, 10,000 per request. A request with a bbox fetches what intersects it, and any other fetches the whole layer. There is no feature cap, rate limit or upstream timeout.
 
-A layer or collection name is a Ptolemy dataset name. Ptolemy matches the bbox, so Fenestra needs a Ptolemy from 2026-12-17 or later, where items pages are in feature id order. Features come from the dataset's `main` branch, or its first branch when there is no `main`. Elevations are dropped, and an empty point is served with a null geometry. Requests to Ptolemy carry no credentials. Fenestra runs as part of viewtopia's `docker-compose.platform.yml`, and tagged releases publish `ghcr.io/geolang/fenestra`.
+A layer or collection name is a Ptolemy dataset name. Ptolemy matches the bbox, so Fenestra needs a Ptolemy from 2026-12-17 or later, where items pages are in feature id order. Features come from the dataset's `main` branch, or its first branch when there is no `main`. Elevations are dropped, and an empty point is served with a null geometry. Fenestra runs as part of viewtopia's `docker-compose.platform.yml`, and tagged releases publish `ghcr.io/geolang/fenestra`.
+
+## Private datasets
+
+Fenestra sends the credential of each request on to Ptolemy, and Ptolemy decides what that caller may read. A request without one gets the public datasets. Fenestra has no credential of its own. Capabilities, DescribeFeatureType and the collection list include only what the caller may read, and a private dataset the caller may not read gets the same answer as a name that does not exist.
+
+The credential is a platform JWT or a Ptolemy API key (`ptk_...`), in the `Authorization` header as either of:
+
+- `Authorization: Bearer <credential>`
+- HTTP Basic, with any user name and the credential as the password
+
+A credential in the query string or in any other header is ignored. An `Authorization` header that cannot be read, or whose credential is expired, revoked or badly signed, gets 401, on public datasets too. Each request with a credential costs one more request to Ptolemy for that check, and answers 502 when Ptolemy cannot be reached. Answers to a request with a credential have `Cache-Control: private, no-store`.
+
+An API key reads the private datasets granted to its subject, `apikey:<row id>`, and a key with the `admin` role reads every dataset. See [Ptolemy's access control](https://github.com/GeoLang/ptolemy/blob/master/docs/reference.md#access-control).
+
+In QGIS, create an authentication configuration and select it on the WMS, WMTS, WFS or OGC API Features connection. Use method Basic authentication with any user name and the key as the password, or method API Header with `Authorization` set to `Bearer <key>`.
+
+Coverages served over WCS are files in `COVERAGE_DIR`, not Ptolemy datasets, so they have no per-caller access. `FENESTRA_JWT_SECRET` closes the whole server, WCS included, to requests without a platform JWT that has a role. API keys are refused when it is set.
 
 ## Usage
 
 Start a local [Ptolemy](https://github.com/GeoLang/ptolemy#quick-start)
-with a public dataset. Point Fenestra at it from the Fenestra checkout:
+with a dataset. Point Fenestra at it from the Fenestra checkout:
 
 ```sh
 PTOLEMY_URL=http://127.0.0.1:3000 cargo run --release -p fenestra-cli -- serve --host 127.0.0.1 --port 8080
 ```
 
-In another terminal, list the datasets Fenestra can serve. If you used the
+In another terminal, list the public datasets. If you used the
 Ptolemy quick start, query its `demo-roads` dataset:
 
 ```sh
@@ -78,7 +95,7 @@ With the binary installed, use `fenestra serve` in place of `cargo run`.
 |---|---|---|
 | `PTOLEMY_URL` | `http://ptolemy:3000` | feature source |
 | `COVERAGE_DIR` | `coverages` | GeoTIFF coverages for WCS |
-| `FENESTRA_JWT_SECRET` | unset (auth off) | JWT secret for `Authorization: Bearer`, at least 32 bytes. The server refuses to start when it is blank or shorter. Health, probes and metrics stay public |
+| `FENESTRA_JWT_SECRET` | unset (a request needs no token) | with it, every request needs a platform JWT signed with this secret, which must be the same as Ptolemy's `PLATFORM_JWT_SECRET`. At least 32 bytes. The server refuses to start when it is blank or shorter. Health, probes and metrics stay public |
 | `FENESTRA_PUBLIC_URL` | `http://<host>:<port>` | externally reachable base URL, path prefix included, for every capabilities document and OGC API link. Set it behind a reverse proxy |
 
 ## Crates

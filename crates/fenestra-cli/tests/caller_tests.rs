@@ -1,0 +1,349 @@
+use axum::body::{Body, to_bytes};
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, Request, StatusCode, header};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use fenestra_cli::coverage::CoverageCatalog;
+use fenestra_cli::source::PtolemyFeatureSource;
+use fenestra_cli::{AppState, build_router};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+use tower::ServiceExt;
+
+const READER_KEY: &str = "ptk_reader";
+const OTHER_KEY: &str = "ptk_other";
+const TOOL_TOKEN: &str = "tool.jwt";
+
+#[derive(Clone, Default)]
+struct StubPtolemy {
+    received: Arc<Mutex<Vec<HeaderMap>>>,
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .map(|value| value.to_str().unwrap().strip_prefix("Bearer ").unwrap())
+}
+
+fn reads_private(headers: &HeaderMap) -> bool {
+    matches!(bearer(headers), Some(READER_KEY | TOOL_TOKEN))
+}
+
+async fn projects(State(stub): State<StubPtolemy>, headers: HeaderMap) -> StatusCode {
+    stub.received.lock().unwrap().push(headers.clone());
+    match bearer(&headers) {
+        Some(READER_KEY | OTHER_KEY) => StatusCode::OK,
+        Some(TOOL_TOKEN) => StatusCode::FORBIDDEN,
+        _ => StatusCode::UNAUTHORIZED,
+    }
+}
+
+async fn datasets(State(stub): State<StubPtolemy>, headers: HeaderMap) -> Json<Value> {
+    stub.received.lock().unwrap().push(headers.clone());
+    let mut listed = vec![json!({"id": "open", "name": "roads", "geometry_type": "point"})];
+    if reads_private(&headers) {
+        listed.push(json!({"id": "closed", "name": "sites", "geometry_type": "point"}));
+    }
+    Json(json!(listed))
+}
+
+async fn dataset_content(
+    State(stub): State<StubPtolemy>,
+    Path(dataset): Path<String>,
+    headers: HeaderMap,
+    body: Value,
+) -> Response {
+    stub.received.lock().unwrap().push(headers.clone());
+    if dataset == "closed" && !reads_private(&headers) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    Json(body).into_response()
+}
+
+impl StubPtolemy {
+    fn router(&self) -> Router {
+        let branches = |stub, path, headers| {
+            dataset_content(stub, path, headers, json!([{"id": "b1", "name": "main"}]))
+        };
+        let items = |stub, path, headers| {
+            let feature = json!({
+                "type": "Feature", "id": "1", "properties": {"rent": 5200},
+                "geometry": {"type": "Point", "coordinates": [7.42, 43.73]}
+            });
+            dataset_content(stub, path, headers, json!({"features": [feature]}))
+        };
+        Router::new()
+            .route("/api/v1/projects", get(projects))
+            .route("/api/v1/datasets", get(datasets))
+            .route("/api/v1/datasets/{id}/branches", get(branches))
+            .route("/api/v1/ogc/collections/{id}/items", get(items))
+            .with_state(self.clone())
+    }
+
+    async fn fenestra(&self) -> Router {
+        fenestra_over(self.router()).await
+    }
+}
+
+async fn serve(router: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    format!("http://{address}")
+}
+
+async fn fenestra_over(ptolemy: Router) -> Router {
+    build_router(AppState {
+        source: Arc::new(PtolemyFeatureSource::new(serve(ptolemy).await)),
+        coverages: Arc::new(CoverageCatalog::new("nonexistent-coverage-dir")),
+        base_url: "http://localhost:8080".into(),
+    })
+}
+
+struct Answer {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Vec<u8>,
+}
+
+impl Answer {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+async fn fetch(app: &Router, uri: &str, headers: &[(&str, &str)]) -> Answer {
+    let mut request = Request::builder().uri(uri);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let response = app
+        .clone()
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    Answer {
+        status: response.status(),
+        headers: response.headers().clone(),
+        body: to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    }
+}
+
+fn basic(password: &str) -> String {
+    format!("Basic {}", STANDARD.encode(format!("qgis:{password}")))
+}
+
+const LISTINGS: [&str; 5] = [
+    "/wms?request=GetCapabilities",
+    "/wfs?request=GetCapabilities",
+    "/wfs?request=DescribeFeatureType",
+    "/wmts?request=GetCapabilities",
+    "/ogc/collections",
+];
+
+fn data_requests(layer: &str) -> [String; 8] {
+    [
+        format!("/wms?request=GetMap&layers={layer}&crs=EPSG:4326&bbox=7,43,8,44"),
+        format!("/wfs?request=GetFeature&typenames={layer}"),
+        format!("/wfs?request=GetFeature&typenames={layer}&resulttype=hits"),
+        format!("/wmts?request=GetTile&layer={layer}&tilematrix=0&tilerow=0&tilecol=0"),
+        format!("/wmts/{layer}/WebMercatorQuad/0/0/0.png"),
+        format!("/ogc/collections/{layer}"),
+        format!("/ogc/collections/{layer}/items"),
+        format!("/ogc/collections/{layer}/tiles/WebMercatorQuad/0/0/0"),
+    ]
+}
+
+#[tokio::test]
+async fn a_private_dataset_is_served_to_its_reader_only() {
+    let app = StubPtolemy::default().fenestra().await;
+    let reader_credentials = [
+        format!("Bearer {READER_KEY}"),
+        format!("bearer {READER_KEY}"),
+        format!("Bearer {TOOL_TOKEN}"),
+        basic(READER_KEY),
+    ];
+    for reader in &reader_credentials {
+        let reader = [("authorization", reader.as_str())];
+        for listing in LISTINGS {
+            let answer = fetch(&app, listing, &reader).await;
+            assert_eq!(answer.status, StatusCode::OK, "{listing}");
+            assert!(answer.text().contains("sites"), "{listing}");
+        }
+        for request in data_requests("sites") {
+            let answer = fetch(&app, &request, &reader).await;
+            assert_eq!(answer.status, StatusCode::OK, "{request}");
+        }
+    }
+
+    let other = format!("Bearer {OTHER_KEY}");
+    for headers in [&[][..], &[("authorization", other.as_str())][..]] {
+        for listing in LISTINGS {
+            let answer = fetch(&app, listing, headers).await;
+            assert_eq!(answer.status, StatusCode::OK, "{listing}");
+            assert!(answer.text().contains("roads"), "{listing}");
+            assert!(!answer.text().contains("sites"), "{listing}");
+        }
+        for (private, missing) in data_requests("sites").iter().zip(data_requests("absent")) {
+            let private_answer = fetch(&app, private, headers).await;
+            let missing_answer = fetch(&app, &missing, headers).await;
+            assert!(!private_answer.status.is_success(), "{private}");
+            assert_eq!(private_answer.status, missing_answer.status, "{private}");
+            assert_eq!(
+                private_answer.text().replace("sites", "absent"),
+                missing_answer.text(),
+                "{private}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_bad_credential_is_refused_on_public_data_too() {
+    let app = StubPtolemy::default().fenestra().await;
+    let refused = [
+        "Bearer expired.jwt".to_string(),
+        "Bearer ptk_revoked".to_string(),
+        "Bearer ".to_string(),
+        "Bearer".to_string(),
+        "Digest username=ada".to_string(),
+        "Basic not-base64!".to_string(),
+        format!("Basic {}", STANDARD.encode("no colon")),
+        basic("ptk_revoked"),
+        basic(""),
+        basic("line\nbreak"),
+    ];
+    for credential in &refused {
+        for request in LISTINGS
+            .map(String::from)
+            .iter()
+            .chain(&data_requests("roads"))
+        {
+            let answer = fetch(&app, request, &[("authorization", credential)]).await;
+            assert_eq!(
+                answer.status,
+                StatusCode::UNAUTHORIZED,
+                "{credential} {request}"
+            );
+            let is_basic = credential.starts_with("Basic");
+            let challenge = answer.headers[header::WWW_AUTHENTICATE].to_str().unwrap();
+            assert_eq!(challenge.starts_with("Basic "), is_basic, "{credential}");
+            assert!(!answer.text().contains("ptk_revoked"));
+        }
+    }
+
+    let reader = format!("Bearer {READER_KEY}");
+    let two_credentials = [
+        ("authorization", reader.as_str()),
+        ("authorization", "Bearer expired.jwt"),
+    ];
+    let answer = fetch(&app, "/ogc/collections", &two_credentials).await;
+    assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+
+    let probe = fetch(&app, "/health", &[("authorization", "Bearer expired.jwt")]).await;
+    assert_eq!(probe.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn only_the_authorization_header_reaches_ptolemy() {
+    let stub = StubPtolemy::default();
+    let app = stub.fenestra().await;
+    let reader = format!("Bearer {READER_KEY}");
+    let sent = [
+        ("authorization", reader.as_str()),
+        ("cookie", "session=1"),
+        ("x-esri-authorization", reader.as_str()),
+        ("x-api-key", READER_KEY),
+    ];
+    fetch(&app, "/ogc/collections/sites/items", &sent).await;
+    {
+        let received = stub.received.lock().unwrap();
+        assert_eq!(received.len(), 4);
+        for headers in received.iter() {
+            assert_eq!(headers[header::AUTHORIZATION], reader.as_str());
+            for (dropped, _) in &sent[1..] {
+                assert!(!headers.contains_key(*dropped), "{dropped}");
+            }
+        }
+    }
+
+    stub.received.lock().unwrap().clear();
+    let answer = fetch(
+        &app,
+        &format!("/ogc/collections/sites/items?token={READER_KEY}"),
+        &sent[1..],
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::NOT_FOUND);
+    let received = stub.received.lock().unwrap();
+    assert!(!received.is_empty());
+    assert!(
+        received
+            .iter()
+            .all(|headers| !headers.contains_key(header::AUTHORIZATION))
+    );
+}
+
+#[tokio::test]
+async fn a_redirect_is_not_followed() {
+    let elsewhere = StubPtolemy::default();
+    let elsewhere_url = serve(elsewhere.router()).await;
+    let ptolemy =
+        Router::new()
+            .route("/api/v1/projects", get(|| async {}))
+            .route(
+                "/api/v1/datasets",
+                get(move || async move {
+                    Redirect::temporary(&format!("{elsewhere_url}/api/v1/datasets"))
+                }),
+            );
+    let app = fenestra_over(ptolemy).await;
+    let reader = format!("Bearer {READER_KEY}");
+    let answer = fetch(&app, "/ogc/collections", &[("authorization", &reader)]).await;
+    assert_eq!(answer.status, StatusCode::BAD_GATEWAY);
+    assert!(!answer.text().contains(READER_KEY));
+    assert!(elsewhere.received.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_answer_to_a_credential_is_not_cacheable() {
+    let app = StubPtolemy::default().fenestra().await;
+    let reader = format!("Bearer {READER_KEY}");
+    for request in data_requests("roads") {
+        let varies = |answer: &Answer| {
+            answer
+                .headers
+                .get_all(header::VARY)
+                .iter()
+                .any(|value| value.to_str().unwrap().contains("authorization"))
+        };
+        let anonymous = fetch(&app, &request, &[]).await;
+        assert!(varies(&anonymous), "{request}");
+        let answer = fetch(&app, &request, &[("authorization", &reader)]).await;
+        assert!(varies(&answer), "{request}");
+        assert_eq!(
+            answer.headers[header::CACHE_CONTROL],
+            "private, no-store",
+            "{request}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unreachable_ptolemy_is_not_a_bad_token() {
+    let app = build_router(AppState {
+        source: Arc::new(PtolemyFeatureSource::new("http://127.0.0.1:1")),
+        coverages: Arc::new(CoverageCatalog::new("nonexistent-coverage-dir")),
+        base_url: "http://localhost:8080".into(),
+    });
+    let reader = format!("Bearer {READER_KEY}");
+    let answer = fetch(&app, "/ogc/conformance", &[("authorization", &reader)]).await;
+    assert_eq!(answer.status, StatusCode::BAD_GATEWAY);
+    assert!(!answer.text().contains(READER_KEY));
+}

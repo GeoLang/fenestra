@@ -1,11 +1,12 @@
 //! Axum request handlers for WMS, WFS, WMTS, WCS, and OGC API Features.
 
+use crate::caller::Caller;
 use crate::coverage::{CoverageError, bbox_of, crop};
 use crate::openapi::{OPENAPI_MEDIA_TYPE, openapi_document};
 use crate::render::{Crs, bbox_to_4326, build_layer, parse_crs, project_feature, resolve_style};
 use crate::source::{Collection, FeatureQuery, SourceError};
 use crate::{AppState, metrics_counter};
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use fenestra_core::crs::{EPSG_3857, EPSG_4326};
@@ -161,6 +162,7 @@ fn within(bbox: BboxFilter) -> FeatureQuery {
 
 async fn per_layer<T: Send + 'static>(
     state: &AppState,
+    caller: &Caller,
     layers: &[String],
     query: &FeatureQuery,
     map: fn(Vec<Feature>) -> T,
@@ -168,10 +170,11 @@ async fn per_layer<T: Send + 'static>(
     let mut tasks = tokio::task::JoinSet::new();
     for (index, layer) in layers.iter().enumerate() {
         let source = state.source.clone();
+        let caller = caller.clone();
         let layer = layer.clone();
         let query = query.clone();
         tasks.spawn(async move {
-            let mapped = match source.features(&layer, &query).await {
+            let mapped = match source.features(&caller, &layer, &query).await {
                 Ok(features) => Ok(map(features)),
                 Err(SourceError::NotFound(_)) => Ok(map(Vec::new())),
                 Err(e) => Err(e),
@@ -200,11 +203,14 @@ fn first_of(features: Vec<Feature>) -> Option<Feature> {
 
 /// Build the capabilities view of the source: one layer per collection, with
 /// the extent of its features.
-async fn config_with_layers(state: &AppState) -> Result<ServiceConfig, SourceError> {
+async fn config_with_layers(
+    state: &AppState,
+    caller: &Caller,
+) -> Result<ServiceConfig, SourceError> {
     let mut config = ServiceConfig::default();
-    let collections = state.source.collections().await?;
+    let collections = state.source.collections(caller).await?;
     let names: Vec<String> = collections.iter().map(|c| c.id.clone()).collect();
-    let extents = per_layer(state, &names, &FeatureQuery::default(), extent_of).await?;
+    let extents = per_layer(state, caller, &names, &FeatureQuery::default(), extent_of).await?;
     config.layers = collections
         .iter()
         .zip(extents)
@@ -223,13 +229,14 @@ async fn config_with_layers(state: &AppState) -> Result<ServiceConfig, SourceErr
 
 pub async fn wms(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     Query(raw): Query<HashMap<String, String>>,
 ) -> Response {
     metrics_counter("fenestra_wms_requests");
     let kvp = Kvp::new(raw);
     match kvp.get("request").unwrap_or("GetCapabilities") {
         "GetCapabilities" => {
-            let config = match config_with_layers(&state).await {
+            let config = match config_with_layers(&state, &caller).await {
                 Ok(config) => config,
                 Err(e) => return upstream_exception(e),
             };
@@ -238,7 +245,7 @@ pub async fn wms(
                 &state.base_url,
             ))
         }
-        "GetMap" => render_getmap(&state, &kvp).await,
+        "GetMap" => render_getmap(&state, &caller, &kvp).await,
         other => bad_request(format!("Unsupported WMS request: {other}")),
     }
 }
@@ -281,7 +288,7 @@ fn requested_styles(kvp: &Kvp, layers: &[&str]) -> Result<Vec<Style>, Error> {
 
 const MAX_IMAGE_SIDE: u32 = 4096;
 
-async fn render_getmap(state: &AppState, kvp: &Kvp) -> Response {
+async fn render_getmap(state: &AppState, caller: &Caller, kvp: &Kvp) -> Response {
     if kvp.get("sld").is_some() {
         return bad_request("SLD by URL is not supported, send the document in SLD_BODY");
     }
@@ -356,7 +363,7 @@ async fn render_getmap(state: &AppState, kvp: &Kvp) -> Response {
     let mut render_layers = Vec::new();
     for (name, style) in layer_names.into_iter().zip(styles) {
         let area = drawn_area(bbox, crs, &request, symbol_overhang_pixels(&style));
-        let features = match state.source.features(name, &within(area)).await {
+        let features = match state.source.features(caller, name, &within(area)).await {
             Ok(f) => f,
             Err(e) => return upstream_error(e),
         };
@@ -370,13 +377,14 @@ async fn render_getmap(state: &AppState, kvp: &Kvp) -> Response {
 
 pub async fn wfs(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     Query(raw): Query<HashMap<String, String>>,
 ) -> Response {
     metrics_counter("fenestra_wfs_requests");
     let kvp = Kvp::new(raw);
     match kvp.get("request").unwrap_or("GetCapabilities") {
         "GetCapabilities" => {
-            let config = match config_with_layers(&state).await {
+            let config = match config_with_layers(&state, &caller).await {
                 Ok(config) => config,
                 Err(e) => return upstream_exception(e),
             };
@@ -385,8 +393,8 @@ pub async fn wfs(
                 &state.base_url,
             ))
         }
-        "DescribeFeatureType" => describe_feature_type(&state, &kvp).await,
-        "GetFeature" => get_feature(&state, &kvp).await,
+        "DescribeFeatureType" => describe_feature_type(&state, &caller, &kvp).await,
+        "GetFeature" => get_feature(&state, &caller, &kvp).await,
         other => ows_exception(
             StatusCode::BAD_REQUEST,
             "OperationNotSupported",
@@ -406,8 +414,8 @@ fn requested_type_names(kvp: &Kvp) -> Vec<&str> {
         .collect()
 }
 
-async fn describe_feature_type(state: &AppState, kvp: &Kvp) -> Response {
-    let collections = match state.source.collections().await {
+async fn describe_feature_type(state: &AppState, caller: &Caller, kvp: &Kvp) -> Response {
+    let collections = match state.source.collections(caller).await {
         Ok(c) => c,
         Err(e) => return upstream_error(e),
     };
@@ -435,7 +443,7 @@ async fn describe_feature_type(state: &AppState, kvp: &Kvp) -> Response {
         bbox: None,
         limit: Some(1),
     };
-    let samples = match per_layer(state, &names, &one_feature, first_of).await {
+    let samples = match per_layer(state, caller, &names, &one_feature, first_of).await {
         Ok(samples) => samples,
         Err(e) => return upstream_exception(e),
     };
@@ -482,7 +490,7 @@ fn parse_wfs_bbox(value: &str) -> Result<BboxFilter, Error> {
     Ok(norm_bbox(bbox_to_4326(bbox, request_crs.crs)))
 }
 
-async fn get_feature(state: &AppState, kvp: &Kvp) -> Response {
+async fn get_feature(state: &AppState, caller: &Caller, kvp: &Kvp) -> Response {
     if let Some(format) = kvp.first(&["outputformat", "output_format"])
         && !GEOJSON_OUTPUT_FORMAT_ALIASES
             .iter()
@@ -527,7 +535,7 @@ async fn get_feature(state: &AppState, kvp: &Kvp) -> Response {
     // narrows the answer rather than the fetch
     let mut collected: Vec<Feature> = Vec::new();
     for name in requested_type_names(kvp) {
-        match state.source.features(name, &query).await {
+        match state.source.features(caller, name, &query).await {
             Ok(features) => collected.extend(features),
             Err(e) => return upstream_error(e),
         }
@@ -549,13 +557,14 @@ async fn get_feature(state: &AppState, kvp: &Kvp) -> Response {
 
 pub async fn wmts(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     Query(raw): Query<HashMap<String, String>>,
 ) -> Response {
     metrics_counter("fenestra_wms_requests");
     let kvp = Kvp::new(raw);
     match kvp.get("request").unwrap_or("GetCapabilities") {
         "GetCapabilities" => {
-            let config = match config_with_layers(&state).await {
+            let config = match config_with_layers(&state, &caller).await {
                 Ok(config) => config,
                 Err(e) => return upstream_exception(e),
             };
@@ -570,7 +579,7 @@ pub async fn wmts(
                 number(&["tilecol", "tile_col"]),
             ) {
                 (Some(matrix), Some(row), Some(col)) => {
-                    render_tile(&state, layer, matrix, row, col).await
+                    render_tile(&state, &caller, layer, matrix, row, col).await
                 }
                 _ => ows_exception(
                     StatusCode::BAD_REQUEST,
@@ -586,17 +595,25 @@ pub async fn wmts(
 
 pub async fn wmts_rest(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     Path((layer, _tms, matrix, row, col)): Path<(String, String, String, u32, String)>,
 ) -> Response {
     metrics_counter("fenestra_wms_requests");
     let col = col.trim_end_matches(".png");
     match col.parse::<u32>() {
-        Ok(col) => render_tile(&state, &layer, &matrix, row, col).await,
+        Ok(col) => render_tile(&state, &caller, &layer, &matrix, row, col).await,
         Err(_) => bad_request("invalid tile column"),
     }
 }
 
-async fn render_tile(state: &AppState, layer: &str, matrix: &str, row: u32, col: u32) -> Response {
+async fn render_tile(
+    state: &AppState,
+    caller: &Caller,
+    layer: &str,
+    matrix: &str,
+    row: u32,
+    col: u32,
+) -> Response {
     let tile = match WmtsGetTileRequest::parse(
         layer,
         "default",
@@ -634,7 +651,7 @@ async fn render_tile(state: &AppState, layer: &str, matrix: &str, row: u32, col:
         &request,
         symbol_overhang_pixels(&style),
     );
-    let features = match state.source.features(layer, &within(area)).await {
+    let features = match state.source.features(caller, layer, &within(area)).await {
         Ok(f) => f,
         Err(e) => return upstream_error(e),
     };
@@ -915,8 +932,11 @@ pub async fn conformance() -> Response {
     Json(ConformanceDeclaration::ogc_api_features_core()).into_response()
 }
 
-pub async fn collections(State(state): State<AppState>) -> Response {
-    match state.source.collections().await {
+pub async fn collections(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> Response {
+    match state.source.collections(&caller).await {
         Ok(cols) => {
             let collections = cols
                 .iter()
@@ -937,8 +957,12 @@ pub async fn collections(State(state): State<AppState>) -> Response {
     }
 }
 
-pub async fn collection(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    match state.source.collections().await {
+pub async fn collection(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.source.collections(&caller).await {
         Ok(cols) => match cols.iter().find(|c| c.id == id) {
             Some(c) => Json(collection_info(c, &state.base_url)).into_response(),
             None => (StatusCode::NOT_FOUND, format!("collection {id} not found")).into_response(),
@@ -968,6 +992,7 @@ fn items_href(
 
 pub async fn items(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     Path(id): Path<String>,
     Query(raw): Query<HashMap<String, String>>,
 ) -> Response {
@@ -989,7 +1014,7 @@ pub async fn items(
     };
 
     let query = FeatureQuery { bbox, limit: None };
-    let features = match state.source.features(&id, &query).await {
+    let features = match state.source.features(&caller, &id, &query).await {
         Ok(f) => f,
         Err(e) => return source_error(e),
     };
@@ -1030,9 +1055,10 @@ pub async fn items(
 
 pub async fn item(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     Path((id, feature_id)): Path<(String, String)>,
 ) -> Response {
-    let found = match state.source.feature(&id, &feature_id).await {
+    let found = match state.source.feature(&caller, &id, &feature_id).await {
         Ok(f) => f,
         Err(e) => return source_error(e),
     };
@@ -1064,6 +1090,7 @@ pub async fn openapi(State(state): State<AppState>) -> Response {
 /// filtered in CRS84 and encoded in the tile's own web mercator box.
 pub async fn collection_tile(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     Path((id, tile_matrix, tile_row, tile_col)): Path<(String, u32, u32, u32)>,
 ) -> Response {
     metrics_counter("fenestra_vector_tile_requests");
@@ -1082,7 +1109,11 @@ pub async fn collection_tile(
     let (min_x, min_y, max_x, max_y) = tile.tile_bounds();
     let bbox = [min_x, min_y, max_x, max_y];
     let tile_area = norm_bbox(bbox_to_4326(bbox, Crs::WebMercator));
-    let features = match state.source.features(&id, &within(tile_area)).await {
+    let features = match state
+        .source
+        .features(&caller, &id, &within(tile_area))
+        .await
+    {
         Ok(f) => f,
         Err(e) => return source_error(e),
     };

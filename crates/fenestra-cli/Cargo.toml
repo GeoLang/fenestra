@@ -23,6 +23,7 @@ jung-mvt.workspace = true
 clap = { version = "4", features = ["derive"] }
 axum = "0.8"
 async-trait = "0.1"
+base64 = "0.23"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 jiff = "1.0.3"
 metrics = "0.25"
