@@ -117,7 +117,7 @@
 <h3>Vector Tiles</h3>
 <ul>
 <li>MVT per collection on the WebMercatorQuad grid</li>
-<li>One layer per tile, named after the collection</li>
+<li>One layer per tile, named by the collection id</li>
 <li>Unclipped and unsimplified</li>
 <li>Non-scalar properties and non-numeric ids left out</li>
 </ul>
@@ -136,7 +136,7 @@
 <h3>Configuration</h3>
 <ul>
 <li>No config file, settings come from flags and environment variables</li>
-<li>Layers are Ptolemy datasets, read from the main branch or else the first branch</li>
+<li>Layers are Ptolemy datasets, named by dataset id and titled by dataset name, read from the main branch or else the first branch</li>
 <li>FENESTRA_PUBLIC_URL sets the base of every capabilities URL</li>
 </ul>
 </div>
@@ -149,9 +149,9 @@
 <h2>Quick Start</h2>
 <p>Start a local <a href="https://github.com/GeoLang/ptolemy#quick-start">Ptolemy</a> and load a dataset. In the Fenestra checkout, set the upstream URL and run the gateway:</p>
 <pre><code>PTOLEMY_URL=http://127.0.0.1:3000 cargo run --release -p fenestra-cli -- serve --host 127.0.0.1 --port 8080</code></pre>
-<p>In another terminal, list the public collections and fetch the features from the Ptolemy quick start's <code>demo-roads</code> dataset.</p>
+<p>In another terminal, list the public collections, then fetch the features of one by its <code>id</code>.</p>
 <pre><code>curl -fsS http://127.0.0.1:8080/ogc/collections
-curl -fsS 'http://127.0.0.1:8080/wfs?SERVICE=WFS&amp;REQUEST=GetFeature&amp;TYPENAMES=demo-roads&amp;COUNT=10'</code></pre>
+curl -fsS 'http://127.0.0.1:8080/wfs?SERVICE=WFS&amp;REQUEST=GetFeature&amp;TYPENAMES=&lt;id&gt;&amp;COUNT=10'</code></pre>
 </div>
 </section>
 </main>

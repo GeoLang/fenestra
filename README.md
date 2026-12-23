@@ -14,7 +14,7 @@ OGC services gateway for the GeoLang GIS stack, the GeoLang counterpart to GeoSe
 - **WMTS 1.0.0.** GetCapabilities and GetTile, KVP and RESTful, on WebMercatorQuad. Capabilities list levels 0 to 18, and GetTile serves up to 24. A `TILEMATRIX` that is not a level, or a row or column outside it, gets 400. Tiles go through the WMS render path unstyled, on a transparent background.
 - **WCS 2.0.1 core, KVP.** GetCapabilities, DescribeCoverage, and GetCoverage with bbox subsetting in the native CRS, returned as GeoTIFF. Each GeoTIFF file in `COVERAGE_DIR` is one coverage, and its id is the file stem. Single-band float64 only, with no reprojection or scaling. A file without a CRS geokey is declared EPSG:4326.
 - **OGC API Features.** Landing page, conformance, collections, items with bbox filtering and pagination, single features at `items/{featureId}`, and the OpenAPI 3.0 document at `/ogc/api`. An items page links `self`, `collection` and whichever of `next` and `prev` exist, each carrying the request's `limit` and `bbox`. The single-item route pages through Ptolemy's GeoJSON export 10,000 rows at a time, so a missing id costs one request per 10,000 features. Read only, with no CQL2 or `datetime` filtering.
-- **Vector tiles.** `/ogc/collections/{id}/tiles/WebMercatorQuad/{tileMatrix}/{tileRow}/{tileCol}` returns MVT with one layer named after the collection, features in web mercator at a 4096 extent. Tiles are unclipped and unsimplified: a feature that touches the tile is encoded whole. A GeometryCollection becomes one feature per part. Polygon rings are rewound to the winding the MVT spec requires, whatever winding the source data has. Properties that are not a string, number or boolean are dropped, and so is any feature id that is not a number.
+- **Vector tiles.** `/ogc/collections/{id}/tiles/WebMercatorQuad/{tileMatrix}/{tileRow}/{tileCol}` returns MVT with one layer named by the collection id, features in web mercator at a 4096 extent. Tiles are unclipped and unsimplified: a feature that touches the tile is encoded whole. A GeometryCollection becomes one feature per part. Polygon rings are rewound to the winding the MVT spec requires, whatever winding the source data has. Properties that are not a string, number or boolean are dropped, and so is any feature id that is not a number.
 - **Capabilities documents.** WMS, WFS, WMTS and WCS each declare their namespace and `xsi:schemaLocation` and build every OnlineResource from `FENESTRA_PUBLIC_URL`. Each layer carries the extent of its own features, or the world extent when it has none. When Ptolemy cannot be read they answer 502. WFS lists its operations and the conformance classes the server implements in `ows:OperationsMetadata`. GDAL's WFS, WMS and WMTS drivers read them: `ogrinfo -ro -so "WFS:http://localhost:8080/wfs"`, `gdalinfo "WMS:http://localhost:8080/wms?"` and `gdalinfo "WMTS:http://localhost:8080/wmts?request=GetCapabilities"`.
 - **Rendering.** CPU rendering with tiny-skia. A GPU backend (Vello/wgpu) sits behind the `vello` feature of `fenestra-core`, is off in the `fenestra` binary and is experimental.
 - **SLD/SE styling.** Parses NamedLayer, Rules, filters (property comparisons, ranges, `ElseFilter`), scale denominators, and the Point, Line, Polygon and Text symbolizers with Fill, Stroke, Graphic and Mark. Every rule that matches a feature draws, every symbolizer in document order, one FeatureTypeStyle after the other. Scale denominators count an EPSG:4326 degree as 111,319.49 m. A polygon with no Fill or no Stroke is drawn without that part. `stroke-dasharray` and `stroke-dashoffset` are drawn on lines, polygon outlines and mark outlines, in pixels. Marks are `square` (the default), `circle`, `triangle`, `star`, `cross` or `x`, with the outlines GeoServer uses, and `Rotation` is clockwise in degrees. Any other `WellKnownName` gets 400. `ExternalGraphic` is ignored. Labels use the bundled Caladea font, and `font-family` is parsed and unused.
@@ -22,11 +22,11 @@ OGC services gateway for the GeoLang GIS stack, the GeoLang counterpart to GeoSe
 
 Fenestra is not tuned for production. Every WMS request, WMTS tile, GetFeature and capabilities document re-fetches its features from Ptolemy with no cache, 10,000 per request. A request with a bbox fetches what intersects it, and any other fetches the whole layer. There is no feature cap, rate limit or upstream timeout.
 
-A layer or collection name is a Ptolemy dataset name. Ptolemy matches the bbox, so Fenestra needs a Ptolemy from 2026-12-17 or later, where items pages are in feature id order. Features come from the dataset's `main` branch, or its first branch when there is no `main`. Elevations are dropped, and an empty point is served with a null geometry. Fenestra runs as part of viewtopia's `docker-compose.platform.yml`, and tagged releases publish `ghcr.io/geolang/fenestra`.
+A layer name or collection id is the id of a Ptolemy dataset, and its title is the dataset's name. Dataset names repeat across creators, so a request by name gets no data. WFS type names are the id after `dataset-`, because XML names cannot start with a digit, and `TYPENAMES` takes the id with or without it. The NamedLayer of an SLD document is matched to the id too. Ptolemy matches the bbox, so Fenestra needs a Ptolemy from 2026-12-17 or later, where items pages are in feature id order. Features come from the dataset's `main` branch, or its first branch when there is no `main`. Elevations are dropped, and an empty point is served with a null geometry. Fenestra runs as part of viewtopia's `docker-compose.platform.yml`, and tagged releases publish `ghcr.io/geolang/fenestra`.
 
 ## Private datasets
 
-Fenestra sends the credential of each request on to Ptolemy, and Ptolemy decides what that caller may read. A request without one gets the public datasets. Fenestra has no credential of its own. Capabilities, DescribeFeatureType and the collection list include only what the caller may read, and a private dataset the caller may not read gets the same answer as a name that does not exist.
+Fenestra sends the credential of each request on to Ptolemy, and Ptolemy decides what that caller may read. A request without one gets the public datasets. Fenestra has no credential of its own. Capabilities, DescribeFeatureType and the collection list include only what the caller may read, and a private dataset the caller may not read gets the same answer as an id that does not exist.
 
 The credential is a platform JWT or a Ptolemy API key (`ptk_...`), in the `Authorization` header as either of:
 
@@ -50,12 +50,11 @@ with a dataset. Point Fenestra at it from the Fenestra checkout:
 PTOLEMY_URL=http://127.0.0.1:3000 cargo run --release -p fenestra-cli -- serve --host 127.0.0.1 --port 8080
 ```
 
-In another terminal, list the public datasets. If you used the
-Ptolemy quick start, query its `demo-roads` dataset:
+In another terminal, list the public datasets, then query one by its `id`:
 
 ```sh
 curl -fsS http://127.0.0.1:8080/ogc/collections
-curl -fsS 'http://127.0.0.1:8080/wfs?SERVICE=WFS&REQUEST=GetFeature&TYPENAMES=demo-roads&COUNT=10'
+curl -fsS 'http://127.0.0.1:8080/wfs?SERVICE=WFS&REQUEST=GetFeature&TYPENAMES=<id>&COUNT=10'
 ```
 
 With the binary installed, use `fenestra serve` in place of `cargo run`.
@@ -70,9 +69,9 @@ With the binary installed, use `fenestra serve` in place of `cargo run`.
 - `GET /wms?SERVICE=WMS&REQUEST=GetMap&LAYERS=...&BBOX=...&WIDTH=256&HEIGHT=256&FORMAT=image/png`
 - `GET /wms?SERVICE=WMS&REQUEST=GetMap&LAYERS=...&SLD_BODY=<url-encoded SLD>`: the map in the style of that document
 - `GET /wfs?SERVICE=WFS&REQUEST=GetCapabilities`
-- `GET /wfs?SERVICE=WFS&REQUEST=DescribeFeatureType&TYPENAMES=roads`: every feature type when `TYPENAMES` is omitted
-- `GET /wfs?SERVICE=WFS&REQUEST=GetFeature&TYPENAMES=roads&COUNT=10&STARTINDEX=20`
-- `GET /wfs?SERVICE=WFS&REQUEST=GetFeature&TYPENAMES=roads&RESULTTYPE=hits`: match count only
+- `GET /wfs?SERVICE=WFS&REQUEST=DescribeFeatureType&TYPENAMES=<id>`: every feature type when `TYPENAMES` is omitted
+- `GET /wfs?SERVICE=WFS&REQUEST=GetFeature&TYPENAMES=<id>&COUNT=10&STARTINDEX=20`
+- `GET /wfs?SERVICE=WFS&REQUEST=GetFeature&TYPENAMES=<id>&RESULTTYPE=hits`: match count only
 - `GET /wmts?SERVICE=WMTS&REQUEST=GetCapabilities`
 - `GET /wmts?SERVICE=WMTS&REQUEST=GetTile&LAYER=...&TILEMATRIX=...&TILEROW=0&TILECOL=0`
 - `GET /wmts/{layer}/{tileMatrixSet}/{tileMatrix}/{tileRow}/{tileCol}.png`: `.png` is optional, and the tile matrix set segment is not checked

@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- 2026-12-23: layers and collections are identified by Ptolemy dataset id, with the
+  dataset name as their title. Two datasets with one name are both served. Requests
+  by dataset name no longer work.
+- 2026-12-23: WFS type names are `dataset-<id>`, because an XML name cannot start
+  with a digit.
+
 ## [0.4.0] - 2026-12-22
 
 ### Added

@@ -1,7 +1,7 @@
 //! Feature data source abstraction plus a Ptolemy-backed implementation.
 //!
-//! Layer/collection names map directly to Ptolemy dataset names. The default
-//! branch is `main` when present, otherwise the first branch.
+//! A layer or collection id is a Ptolemy dataset id. The default branch is
+//! `main` when present, otherwise the first branch.
 
 use crate::caller::Caller;
 use async_trait::async_trait;
@@ -11,6 +11,7 @@ use reqwest::header::AUTHORIZATION;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use uuid::Uuid;
 
 // ptolemy answers a higher limit with this many rows and no error
 const PTOLEMY_PAGE: usize = 10_000;
@@ -46,7 +47,7 @@ impl std::fmt::Display for SourceError {
 
 impl std::error::Error for SourceError {}
 
-/// A source of geospatial features keyed by layer/collection name.
+/// A source of geospatial features keyed by collection id.
 ///
 /// Implementations return features in EPSG:4326 (lon/lat); reprojection for
 /// rendering happens in the request handlers.
@@ -141,6 +142,22 @@ fn unexpected_status(status: StatusCode) -> SourceError {
     SourceError::Upstream(format!("ptolemy answered {status}"))
 }
 
+async fn read_json<T: DeserializeOwned>(response: reqwest::Response) -> Result<T, SourceError> {
+    if !response.status().is_success() {
+        return Err(unexpected_status(response.status()));
+    }
+    response
+        .json()
+        .await
+        .map_err(|e| SourceError::Upstream(e.to_string()))
+}
+
+fn parse_dataset_id(layer: &str) -> Result<Uuid, SourceError> {
+    layer
+        .parse()
+        .map_err(|_| SourceError::NotFound(format!("dataset {layer}")))
+}
+
 /// Feature source backed by a running Ptolemy instance.
 pub struct PtolemyFeatureSource {
     base: String,
@@ -186,14 +203,7 @@ impl PtolemyFeatureSource {
         caller: &Caller,
         url: &str,
     ) -> Result<T, SourceError> {
-        let response = self.send(self.client.get(url), caller).await?;
-        if !response.status().is_success() {
-            return Err(unexpected_status(response.status()));
-        }
-        response
-            .json()
-            .await
-            .map_err(|e| SourceError::Upstream(e.to_string()))
+        read_json(self.send(self.client.get(url), caller).await?).await
     }
 
     async fn datasets(&self, caller: &Caller) -> Result<Vec<DatasetDto>, SourceError> {
@@ -201,18 +211,14 @@ impl PtolemyFeatureSource {
             .await
     }
 
-    async fn dataset_id(&self, caller: &Caller, name: &str) -> Result<String, SourceError> {
-        self.datasets(caller)
-            .await?
-            .into_iter()
-            .find(|d| d.name == name)
-            .map(|d| d.id)
-            .ok_or_else(|| SourceError::NotFound(format!("dataset {name}")))
-    }
-
-    async fn branch_id(&self, caller: &Caller, dataset_id: &str) -> Result<String, SourceError> {
+    async fn branch_id(&self, caller: &Caller, dataset_id: Uuid) -> Result<String, SourceError> {
         let url = format!("{}/api/v1/datasets/{dataset_id}/branches", self.base);
-        let branches: Vec<BranchDto> = self.get_json(caller, &url).await?;
+        let response = self.send(self.client.get(url), caller).await?;
+        // ptolemy answers 404 to a dataset the caller may not read too
+        if response.status() == StatusCode::NOT_FOUND {
+            return Err(SourceError::NotFound(format!("dataset {dataset_id}")));
+        }
+        let branches: Vec<BranchDto> = read_json(response).await?;
         branches
             .iter()
             .find(|b| b.name == "main")
@@ -246,8 +252,8 @@ impl FeatureSource for PtolemyFeatureSource {
             .await?
             .into_iter()
             .map(|d| Collection {
-                title: d.name.clone(),
-                id: d.name,
+                id: d.id,
+                title: d.name,
                 geometry_type: d.geometry_type,
             })
             .collect())
@@ -259,8 +265,8 @@ impl FeatureSource for PtolemyFeatureSource {
         layer: &str,
         query: &FeatureQuery,
     ) -> Result<Vec<Feature>, SourceError> {
-        let dataset_id = self.dataset_id(caller, layer).await?;
-        let branch_id = self.branch_id(caller, &dataset_id).await?;
+        let dataset_id = parse_dataset_id(layer)?;
+        let branch_id = self.branch_id(caller, dataset_id).await?;
         let mut url = format!(
             "{}/api/v1/ogc/collections/{dataset_id}/items?branch={branch_id}",
             self.base
@@ -298,8 +304,8 @@ impl FeatureSource for PtolemyFeatureSource {
         layer: &str,
         id: &str,
     ) -> Result<Option<Feature>, SourceError> {
-        let dataset_id = self.dataset_id(caller, layer).await?;
-        let branch_id = self.branch_id(caller, &dataset_id).await?;
+        let dataset_id = parse_dataset_id(layer)?;
+        let branch_id = self.branch_id(caller, dataset_id).await?;
         let mut offset = 0;
         loop {
             let url = format!(

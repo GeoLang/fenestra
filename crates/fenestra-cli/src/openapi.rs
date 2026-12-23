@@ -38,7 +38,7 @@ const COLLECTION_ID: Parameter = Parameter {
     name: "id",
     location: "path",
     schema_type: "string",
-    description: "Collection identifier",
+    description: "Ptolemy dataset id",
 };
 const FEATURE_ID: Parameter = Parameter {
     name: "featureId",
@@ -105,7 +105,7 @@ const WMTS_REST_PARAMETERS: &[Parameter] = &[
         name: "layer",
         location: "path",
         schema_type: "string",
-        description: "Layer identifier",
+        description: "Ptolemy dataset id",
     },
     Parameter {
         name: "tms",

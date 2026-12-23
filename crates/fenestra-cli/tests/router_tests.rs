@@ -904,7 +904,7 @@ async fn wfs_getcapabilities_gives_each_feature_type_the_extent_of_its_features(
     let feature_type = descendant(document.root_element(), WFS_NAMESPACE, "FeatureType");
     assert_eq!(
         text(descendant(feature_type, WFS_NAMESPACE, "Name")),
-        "monaco_pois"
+        "dataset-monaco_pois"
     );
     let bounding_box = descendant(feature_type, OWS_1_1_NAMESPACE, "WGS84BoundingBox");
     assert_eq!(
@@ -919,7 +919,8 @@ async fn wfs_getcapabilities_gives_each_feature_type_the_extent_of_its_features(
 
 #[tokio::test]
 async fn wfs_describefeaturetype_types_the_geometry_and_properties() {
-    let (status, body) = get("/wfs?request=DescribeFeatureType&typenames=monaco_pois").await;
+    let (status, body) =
+        get("/wfs?request=DescribeFeatureType&typenames=dataset-monaco_pois").await;
     assert_eq!(status, StatusCode::OK);
     let xml = String::from_utf8(body).unwrap();
     let document = roxmltree::Document::parse(&xml).expect("well formed schema");
@@ -928,7 +929,7 @@ async fn wfs_describefeaturetype_types_the_geometry_and_properties() {
 
     let element = descendants(root, XSD_NAMESPACE, "element")
         .into_iter()
-        .find(|node| node.attribute("name") == Some("monaco_pois"))
+        .find(|node| node.attribute("name") == Some("dataset-monaco_pois"))
         .expect("top level element");
     assert_eq!(
         element.attribute("substitutionGroup"),
@@ -959,7 +960,7 @@ async fn wfs_describefeaturetype_without_a_typename_describes_every_type() {
     let document = roxmltree::Document::parse(&xml).unwrap();
     let types = descendants(document.root_element(), XSD_NAMESPACE, "complexType");
     assert_eq!(types.len(), 1);
-    assert_eq!(types[0].attribute("name"), Some("monaco_poisType"));
+    assert_eq!(types[0].attribute("name"), Some("dataset-monaco_poisType"));
 }
 
 #[tokio::test]

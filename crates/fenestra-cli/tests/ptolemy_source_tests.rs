@@ -11,6 +11,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
 
+const PARCELS: &str = "019b4a10-0000-7000-8000-000000000001";
+
 #[derive(Clone)]
 struct StubPtolemy {
     features: Arc<Vec<Value>>,
@@ -48,16 +50,19 @@ impl StubPtolemy {
             .route(
                 "/api/v1/datasets",
                 get(|| async {
-                    Json(json!([{"id": "d1", "name": "parcels", "geometry_type": "geometry"}]))
+                    Json(json!([{"id": PARCELS, "name": "parcels", "geometry_type": "geometry"}]))
                 }),
             )
             .route(
-                "/api/v1/datasets/d1/branches",
+                &format!("/api/v1/datasets/{PARCELS}/branches"),
                 get(|| async {
                     Json(json!([{"id": "b1", "name": "draft"}, {"id": "b2", "name": "main"}]))
                 }),
             )
-            .route("/api/v1/ogc/collections/d1/items", get(stub_items))
+            .route(
+                &format!("/api/v1/ogc/collections/{PARCELS}/items"),
+                get(stub_items),
+            )
             .with_state(self.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -121,13 +126,17 @@ async fn every_feature_past_the_ptolemy_page_is_served() {
 
     let hits = fetch(
         &app,
-        "/wfs?request=GetFeature&typenames=parcels&resulttype=hits",
+        &format!("/wfs?request=GetFeature&typenames={PARCELS}&resulttype=hits"),
     )
     .await;
     let hits = String::from_utf8(hits).unwrap();
     assert!(hits.contains(r#"numberMatched="20001""#), "{hits}");
 
-    let page = fetch(&app, "/ogc/collections/parcels/items?limit=5&offset=20000").await;
+    let page = fetch(
+        &app,
+        &format!("/ogc/collections/{PARCELS}/items?limit=5&offset=20000"),
+    )
+    .await;
     let page: Value = serde_json::from_slice(&page).unwrap();
     assert_eq!(page["numberMatched"], 20_001);
     assert_eq!(page["features"].as_array().unwrap().len(), 1);
@@ -145,7 +154,11 @@ async fn every_feature_past_the_ptolemy_page_is_served() {
 async fn describe_feature_type_asks_ptolemy_for_one_feature() {
     let stub = StubPtolemy::new(points_with_the_last_one_far_away());
     let app = stub.fenestra().await;
-    fetch(&app, "/wfs?request=DescribeFeatureType&typenames=parcels").await;
+    fetch(
+        &app,
+        &format!("/wfs?request=DescribeFeatureType&typenames={PARCELS}"),
+    )
+    .await;
     let queries = stub.item_queries.lock().unwrap();
     assert_eq!(queries.len(), 1);
     assert_eq!(queries[0]["limit"], "1");
@@ -166,10 +179,12 @@ fn parcel_around_every_view() -> StubPtolemy {
 #[tokio::test]
 async fn a_polygon_with_no_vertex_in_the_view_is_drawn() {
     // both views are inside the parcel, WMTS tile 12/1493/2132 covers Monaco
-    for view in [
-        "/wms?request=GetMap&version=1.3.0&layers=parcels&crs=EPSG:4326\
-         &bbox=43.72,7.40,43.75,7.44&width=256&height=256",
-        "/wmts?request=GetTile&layer=parcels&tilematrix=12&tilerow=1493&tilecol=2132",
+    for view in &[
+        format!(
+            "/wms?request=GetMap&version=1.3.0&layers={PARCELS}&crs=EPSG:4326\
+         &bbox=43.72,7.40,43.75,7.44&width=256&height=256"
+        ),
+        format!("/wmts?request=GetTile&layer={PARCELS}&tilematrix=12&tilerow=1493&tilecol=2132"),
     ] {
         let image = fetch(&parcel_around_every_view().fenestra().await, view).await;
         let mut reader = png::Decoder::new(&image[..]).read_info().unwrap();
@@ -183,10 +198,12 @@ async fn a_polygon_with_no_vertex_in_the_view_is_drawn() {
 
 #[tokio::test]
 async fn a_bbox_is_matched_by_ptolemy_in_longitude_latitude_order() {
-    for request in [
-        "/wfs?request=GetFeature&typenames=parcels\
-         &bbox=43.72,7.40,43.75,7.44,urn:ogc:def:crs:EPSG::4326",
-        "/ogc/collections/parcels/items?bbox=7.40,43.72,7.44,43.75",
+    for request in &[
+        format!(
+            "/wfs?request=GetFeature&typenames={PARCELS}\
+         &bbox=43.72,7.40,43.75,7.44,urn:ogc:def:crs:EPSG::4326"
+        ),
+        format!("/ogc/collections/{PARCELS}/items?bbox=7.40,43.72,7.44,43.75"),
     ] {
         let stub = parcel_around_every_view();
         let answer = fetch(&stub.fenestra().await, request).await;
@@ -203,12 +220,12 @@ async fn a_vector_tile_keeps_a_polygon_with_no_vertex_in_it() {
     let app = stub.fenestra().await;
     let with_parcel = fetch(
         &app,
-        "/ogc/collections/parcels/tiles/WebMercatorQuad/12/1493/2132",
+        &format!("/ogc/collections/{PARCELS}/tiles/WebMercatorQuad/12/1493/2132"),
     )
     .await;
     let without_features = fetch(
         &StubPtolemy::new(Vec::new()).fenestra().await,
-        "/ogc/collections/parcels/tiles/WebMercatorQuad/12/1493/2132",
+        &format!("/ogc/collections/{PARCELS}/tiles/WebMercatorQuad/12/1493/2132"),
     )
     .await;
     assert!(with_parcel.len() > without_features.len());
@@ -240,7 +257,7 @@ async fn elevations_collections_and_empty_points_do_not_fail_the_layer() {
     .fenestra()
     .await;
 
-    let page = fetch(&app, "/ogc/collections/parcels/items").await;
+    let page = fetch(&app, &format!("/ogc/collections/{PARCELS}/items")).await;
     let page: Value = serde_json::from_slice(&page).unwrap();
     let geometries: Vec<&Value> = page["features"]
         .as_array()
@@ -261,10 +278,12 @@ async fn elevations_collections_and_empty_points_do_not_fail_the_layer() {
         ]
     );
 
-    for uri in [
-        "/wms?request=GetMap&layers=parcels&srs=EPSG:3857&bbox=700000,5300000,900000,5500000",
-        "/ogc/collections/parcels/tiles/WebMercatorQuad/12/1493/2132",
-        "/wfs?request=GetCapabilities",
+    for uri in &[
+        format!(
+            "/wms?request=GetMap&layers={PARCELS}&srs=EPSG:3857&bbox=700000,5300000,900000,5500000"
+        ),
+        format!("/ogc/collections/{PARCELS}/tiles/WebMercatorQuad/12/1493/2132"),
+        "/wfs?request=GetCapabilities".to_string(),
     ] {
         fetch(&app, uri).await;
     }

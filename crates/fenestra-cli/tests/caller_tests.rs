@@ -17,6 +17,11 @@ const READER_KEY: &str = "ptk_reader";
 const OTHER_KEY: &str = "ptk_other";
 const TOOL_TOKEN: &str = "tool.jwt";
 
+const ROADS: &str = "019b4a10-0000-7000-8000-000000000001";
+const PRIVATE_SITES: &str = "019b4a10-0000-7000-8000-000000000002";
+const PUBLIC_SITES: &str = "019b4a10-0000-7000-8000-000000000003";
+const ABSENT: &str = "019b4a10-0000-7000-8000-000000000004";
+
 #[derive(Clone, Default)]
 struct StubPtolemy {
     received: Arc<Mutex<Vec<HeaderMap>>>,
@@ -43,9 +48,12 @@ async fn projects(State(stub): State<StubPtolemy>, headers: HeaderMap) -> Status
 
 async fn datasets(State(stub): State<StubPtolemy>, headers: HeaderMap) -> Json<Value> {
     stub.received.lock().unwrap().push(headers.clone());
-    let mut listed = vec![json!({"id": "open", "name": "roads", "geometry_type": "point"})];
+    let mut listed = vec![
+        json!({"id": ROADS, "name": "roads", "geometry_type": "point"}),
+        json!({"id": PUBLIC_SITES, "name": "sites", "geometry_type": "point"}),
+    ];
     if reads_private(&headers) {
-        listed.push(json!({"id": "closed", "name": "sites", "geometry_type": "point"}));
+        listed.push(json!({"id": PRIVATE_SITES, "name": "sites", "geometry_type": "point"}));
     }
     Json(json!(listed))
 }
@@ -57,7 +65,9 @@ async fn dataset_content(
     body: Value,
 ) -> Response {
     stub.received.lock().unwrap().push(headers.clone());
-    if dataset == "closed" && !reads_private(&headers) {
+    let is_listed = [ROADS, PUBLIC_SITES].contains(&dataset.as_str())
+        || dataset == PRIVATE_SITES && reads_private(&headers);
+    if !is_listed {
         return StatusCode::NOT_FOUND.into_response();
     }
     Json(body).into_response()
@@ -68,12 +78,12 @@ impl StubPtolemy {
         let branches = |stub, path, headers| {
             dataset_content(stub, path, headers, json!([{"id": "b1", "name": "main"}]))
         };
-        let items = |stub, path, headers| {
+        let items = |stub, Path(dataset): Path<String>, headers| {
             let feature = json!({
-                "type": "Feature", "id": "1", "properties": {"rent": 5200},
+                "type": "Feature", "id": format!("feature of {dataset}"), "properties": {"rent": 5200},
                 "geometry": {"type": "Point", "coordinates": [7.42, 43.73]}
             });
-            dataset_content(stub, path, headers, json!({"features": [feature]}))
+            dataset_content(stub, Path(dataset), headers, json!({"features": [feature]}))
         };
         Router::new()
             .route("/api/v1/projects", get(projects))
@@ -174,9 +184,9 @@ async fn a_private_dataset_is_served_to_its_reader_only() {
         for listing in LISTINGS {
             let answer = fetch(&app, listing, &reader).await;
             assert_eq!(answer.status, StatusCode::OK, "{listing}");
-            assert!(answer.text().contains("sites"), "{listing}");
+            assert!(answer.text().contains(PRIVATE_SITES), "{listing}");
         }
-        for request in data_requests("sites") {
+        for request in data_requests(PRIVATE_SITES) {
             let answer = fetch(&app, &request, &reader).await;
             assert_eq!(answer.status, StatusCode::OK, "{request}");
         }
@@ -187,20 +197,55 @@ async fn a_private_dataset_is_served_to_its_reader_only() {
         for listing in LISTINGS {
             let answer = fetch(&app, listing, headers).await;
             assert_eq!(answer.status, StatusCode::OK, "{listing}");
-            assert!(answer.text().contains("roads"), "{listing}");
-            assert!(!answer.text().contains("sites"), "{listing}");
+            assert!(answer.text().contains(ROADS), "{listing}");
+            assert!(!answer.text().contains(PRIVATE_SITES), "{listing}");
         }
-        for (private, missing) in data_requests("sites").iter().zip(data_requests("absent")) {
+        for (private, missing) in data_requests(PRIVATE_SITES)
+            .iter()
+            .zip(data_requests(ABSENT))
+        {
             let private_answer = fetch(&app, private, headers).await;
             let missing_answer = fetch(&app, &missing, headers).await;
             assert!(!private_answer.status.is_success(), "{private}");
             assert_eq!(private_answer.status, missing_answer.status, "{private}");
             assert_eq!(
-                private_answer.text().replace("sites", "absent"),
+                private_answer.text().replace(PRIVATE_SITES, ABSENT),
                 missing_answer.text(),
                 "{private}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn two_datasets_with_one_name_are_both_listed_and_served() {
+    let app = StubPtolemy::default().fenestra().await;
+    let reader = format!("Bearer {READER_KEY}");
+    let reader = [("authorization", reader.as_str())];
+    for listing in LISTINGS {
+        let answer = fetch(&app, listing, &reader).await.text();
+        assert!(answer.contains(PUBLIC_SITES), "{listing}");
+        assert!(answer.contains(PRIVATE_SITES), "{listing}");
+    }
+    for dataset in [PUBLIC_SITES, PRIVATE_SITES] {
+        for request in [
+            format!("/wfs?request=GetFeature&typenames=dataset-{dataset}"),
+            format!("/wfs?request=GetFeature&typenames={dataset}"),
+            format!("/ogc/collections/{dataset}/items"),
+        ] {
+            let page: Value =
+                serde_json::from_slice(&fetch(&app, &request, &reader).await.body).unwrap();
+            assert_eq!(page["numberMatched"], 1, "{request}");
+            assert_eq!(
+                page["features"][0]["id"],
+                format!("feature of {dataset}"),
+                "{request}"
+            );
+        }
+    }
+    for request in data_requests("sites") {
+        let answer = fetch(&app, &request, &reader).await;
+        assert!(!answer.status.is_success(), "{request}");
     }
 }
 
@@ -223,7 +268,7 @@ async fn a_bad_credential_is_refused_on_public_data_too() {
         for request in LISTINGS
             .map(String::from)
             .iter()
-            .chain(&data_requests("roads"))
+            .chain(&data_requests(ROADS))
         {
             let answer = fetch(&app, request, &[("authorization", credential)]).await;
             assert_eq!(
@@ -261,10 +306,15 @@ async fn only_the_authorization_header_reaches_ptolemy() {
         ("x-esri-authorization", reader.as_str()),
         ("x-api-key", READER_KEY),
     ];
-    fetch(&app, "/ogc/collections/sites/items", &sent).await;
+    fetch(
+        &app,
+        &format!("/ogc/collections/{PRIVATE_SITES}/items"),
+        &sent,
+    )
+    .await;
     {
         let received = stub.received.lock().unwrap();
-        assert_eq!(received.len(), 4);
+        assert_eq!(received.len(), 3);
         for headers in received.iter() {
             assert_eq!(headers[header::AUTHORIZATION], reader.as_str());
             for (dropped, _) in &sent[1..] {
@@ -276,7 +326,7 @@ async fn only_the_authorization_header_reaches_ptolemy() {
     stub.received.lock().unwrap().clear();
     let answer = fetch(
         &app,
-        &format!("/ogc/collections/sites/items?token={READER_KEY}"),
+        &format!("/ogc/collections/{PRIVATE_SITES}/items?token={READER_KEY}"),
         &sent[1..],
     )
     .await;
@@ -315,7 +365,7 @@ async fn a_redirect_is_not_followed() {
 async fn an_answer_to_a_credential_is_not_cacheable() {
     let app = StubPtolemy::default().fenestra().await;
     let reader = format!("Bearer {READER_KEY}");
-    for request in data_requests("roads") {
+    for request in data_requests(ROADS) {
         let varies = |answer: &Answer| {
             answer
                 .headers

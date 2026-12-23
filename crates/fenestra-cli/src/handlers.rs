@@ -384,10 +384,13 @@ pub async fn wfs(
     let kvp = Kvp::new(raw);
     match kvp.get("request").unwrap_or("GetCapabilities") {
         "GetCapabilities" => {
-            let config = match config_with_layers(&state, &caller).await {
+            let mut config = match config_with_layers(&state, &caller).await {
                 Ok(config) => config,
                 Err(e) => return upstream_exception(e),
             };
+            for layer in &mut config.layers {
+                layer.name = wfs_type_name(&layer.name);
+            }
             xml_response(fenestra_core::capabilities::wfs_capabilities_xml(
                 &config,
                 &state.base_url,
@@ -404,13 +407,20 @@ pub async fn wfs(
     }
 }
 
-/// The type names a WFS request asks for, with any namespace prefix dropped.
-fn requested_type_names(kvp: &Kvp) -> Vec<&str> {
+const WFS_TYPE_NAME_PREFIX: &str = "dataset-";
+
+fn wfs_type_name(collection_id: &str) -> String {
+    // xml schema names cannot start with a digit, and most dataset ids do
+    format!("{WFS_TYPE_NAME_PREFIX}{collection_id}")
+}
+
+fn requested_collection_ids(kvp: &Kvp) -> Vec<&str> {
     kvp.first(&["typenames", "typename", "type_names"])
         .unwrap_or("")
         .split(',')
         .map(|name| name.rsplit(':').next().unwrap_or(name).trim())
         .filter(|name| !name.is_empty())
+        .map(|name| name.strip_prefix(WFS_TYPE_NAME_PREFIX).unwrap_or(name))
         .collect()
 }
 
@@ -419,7 +429,7 @@ async fn describe_feature_type(state: &AppState, caller: &Caller, kvp: &Kvp) -> 
         Ok(c) => c,
         Err(e) => return upstream_error(e),
     };
-    let requested = requested_type_names(kvp);
+    let requested = requested_collection_ids(kvp);
     let selected: Vec<&Collection> = if requested.is_empty() {
         collections.iter().collect()
     } else {
@@ -451,7 +461,11 @@ async fn describe_feature_type(state: &AppState, caller: &Caller, kvp: &Kvp) -> 
         .iter()
         .zip(&samples)
         .map(|(collection, sample)| {
-            FeatureTypeSchema::derive(&collection.id, &collection.geometry_type, sample.as_ref())
+            FeatureTypeSchema::derive(
+                &wfs_type_name(&collection.id),
+                &collection.geometry_type,
+                sample.as_ref(),
+            )
         })
         .collect();
     (
@@ -534,7 +548,7 @@ async fn get_feature(state: &AppState, caller: &Caller, kvp: &Kvp) -> Response {
     // numberMatched and resultType=hits both need the whole set, so the page
     // narrows the answer rather than the fetch
     let mut collected: Vec<Feature> = Vec::new();
-    for name in requested_type_names(kvp) {
+    for name in requested_collection_ids(kvp) {
         match state.source.features(caller, name, &query).await {
             Ok(features) => collected.extend(features),
             Err(e) => return upstream_error(e),
