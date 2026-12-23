@@ -1,8 +1,13 @@
 use crate::Error;
+use crate::xml::escape;
 use serde::Deserialize;
 
 pub const WHITE_BACKGROUND: [u8; 4] = [255; 4];
 pub const TRANSPARENT_BACKGROUND: [u8; 4] = [0; 4];
+
+pub const FEATURE_INFO_JSON: &str = "application/json";
+pub const FEATURE_INFO_TEXT: &str = "text/plain";
+pub const FEATURE_INFO_FORMATS: [&str; 2] = [FEATURE_INFO_JSON, FEATURE_INFO_TEXT];
 
 /// Parsed WMS GetMap request parameters.
 #[derive(Debug, Clone, Deserialize)]
@@ -33,6 +38,24 @@ impl WmsGetMapRequest {
     pub fn layer_names(&self) -> Vec<&str> {
         self.layers.split(',').collect()
     }
+}
+
+pub fn wms_1_3_exception_xml(code: Option<&str>, message: &str) -> String {
+    let root = r#"<ServiceExceptionReport version="1.3.0" xmlns="http://www.opengis.net/ogc">"#;
+    exception_report_xml(root, code, message)
+}
+
+pub fn wms_1_1_exception_xml(code: Option<&str>, message: &str) -> String {
+    exception_report_xml(r#"<ServiceExceptionReport version="1.1.1">"#, code, message)
+}
+
+fn exception_report_xml(root: &str, code: Option<&str>, message: &str) -> String {
+    let code = code.map_or(String::new(), |code| format!(" code=\"{code}\""));
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{root}\n  \
+         <ServiceException{code}>{}</ServiceException>\n</ServiceExceptionReport>\n",
+        escape(message)
+    )
 }
 
 /// WMS response (placeholder for actual image generation).

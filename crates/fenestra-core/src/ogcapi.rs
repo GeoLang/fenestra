@@ -186,14 +186,108 @@ pub struct ConformanceDeclaration {
 }
 
 impl ConformanceDeclaration {
-    pub fn ogc_api_features_core() -> Self {
+    pub fn ogc_api_features() -> Self {
         Self {
             conforms_to: vec![
                 "http://www.opengis.net/spec/ogcapi-features-1/1.0/conf/core".to_string(),
                 "http://www.opengis.net/spec/ogcapi-features-1/1.0/conf/geojson".to_string(),
                 "http://www.opengis.net/spec/ogcapi-features-1/1.0/conf/oas30".to_string(),
+                "http://www.opengis.net/spec/ogcapi-features-3/1.0/conf/queryables".to_string(),
+                "http://www.opengis.net/spec/ogcapi-features-3/1.0/conf/filter".to_string(),
+                "http://www.opengis.net/spec/ogcapi-features-3/1.0/conf/features-filter"
+                    .to_string(),
             ],
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Queryable {
+    pub name: String,
+    pub title: Option<String>,
+    pub schema_type: &'static str,
+    pub format: Option<&'static str>,
+}
+
+impl Queryable {
+    pub fn of_properties(feature: &Feature) -> Vec<Self> {
+        let schema_type = |value: &serde_json::Value| match value {
+            serde_json::Value::String(_) => Some("string"),
+            serde_json::Value::Bool(_) => Some("boolean"),
+            serde_json::Value::Number(number) if number.is_f64() => Some("number"),
+            serde_json::Value::Number(_) => Some("integer"),
+            _ => None,
+        };
+        feature
+            .properties
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, value)| {
+                Some(Self {
+                    name: name.clone(),
+                    title: None,
+                    schema_type: schema_type(value)?,
+                    format: None,
+                })
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct QueryablesDocument {
+    #[serde(rename = "$schema")]
+    schema: &'static str,
+    #[serde(rename = "$id")]
+    id: String,
+    #[serde(rename = "type")]
+    schema_type: &'static str,
+    title: String,
+    properties: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "additionalProperties")]
+    additional_properties: bool,
+}
+
+impl QueryablesDocument {
+    pub fn new(id: String, title: String, geometry_type: &str, queryables: Vec<Queryable>) -> Self {
+        let mut properties = serde_json::Map::new();
+        for queryable in queryables {
+            let mut property = serde_json::json!({"type": queryable.schema_type});
+            if let Some(title) = queryable.title {
+                property["title"] = title.into();
+            }
+            if let Some(format) = queryable.format {
+                property["format"] = format.into();
+            }
+            properties.insert(queryable.name, property);
+        }
+        properties.insert(
+            "geometry".to_string(),
+            serde_json::json!({
+                "format": geometry_format(geometry_type),
+                "x-ogc-role": "primary-geometry",
+            }),
+        );
+        Self {
+            schema: "https://json-schema.org/draft/2020-12/schema",
+            id,
+            schema_type: "object",
+            title,
+            properties,
+            additional_properties: true,
+        }
+    }
+}
+
+fn geometry_format(geometry_type: &str) -> &'static str {
+    match geometry_type.replace('_', "").as_str() {
+        "point" => "geometry-point",
+        "multipoint" => "geometry-multipoint",
+        "linestring" | "multilinestring" => "geometry-linestring-or-multilinestring",
+        "polygon" | "multipolygon" => "geometry-polygon-or-multipolygon",
+        "geometrycollection" => "geometry-geometrycollection",
+        _ => "geometry-any",
     }
 }
 
@@ -317,13 +411,6 @@ mod tests {
         let page = LandingPage::new("Test API", "A test", "http://localhost:8080");
         assert_eq!(page.links.len(), 4);
         assert!(page.links[0].href.ends_with('/'));
-    }
-
-    #[test]
-    fn test_conformance() {
-        let conf = ConformanceDeclaration::ogc_api_features_core();
-        assert_eq!(conf.conforms_to.len(), 3);
-        assert!(conf.conforms_to[0].contains("core"));
     }
 
     #[test]

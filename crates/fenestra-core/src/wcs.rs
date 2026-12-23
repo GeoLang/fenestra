@@ -5,6 +5,12 @@ use crate::xml::XSI_NAMESPACE;
 use serde::{Deserialize, Serialize};
 
 const WCS_NAMESPACE: &str = "http://www.opengis.net/wcs/2.0";
+const WCS_CRS_NAMESPACE: &str = "http://www.opengis.net/wcs_service-extension_crs/1.0";
+const WCS_PROFILES: [&str; 3] = [
+    "http://www.opengis.net/spec/WCS_service-extension_scaling/1.0/conf/scaling",
+    "http://www.opengis.net/spec/WCS_service-extension_crs/1.0/conf/crs",
+    "http://www.opengis.net/spec/WCS_service-extension_crs/1.0/conf/crs-gridded-coverage",
+];
 const WCS_SCHEMA_LOCATION: &str = "http://schemas.opengis.net/wcs/2.0/wcsAll.xsd";
 
 /// WCS GetCoverage request parameters.
@@ -15,7 +21,6 @@ pub struct WcsGetCoverageRequest {
     pub subset_x: Option<SubsetSpec>,
     pub subset_y: Option<SubsetSpec>,
     pub subset_time: Option<String>,
-    pub scale_factor: Option<f64>,
     pub range_subset: Option<Vec<String>>,
     pub interpolation: Option<Interpolation>,
 }
@@ -34,6 +39,14 @@ pub enum SubsetAxis {
     Y,
 }
 
+fn axis_labelled(label: &str) -> Option<SubsetAxis> {
+    match label.to_ascii_lowercase().as_str() {
+        "x" | "long" | "lon" | "e" | "i" => Some(SubsetAxis::X),
+        "y" | "lat" | "n" | "j" => Some(SubsetAxis::Y),
+        _ => None,
+    }
+}
+
 /// Parse a WCS 2.0 KVP subset value: `x(10,20)`, `Lat(49.5)`, `x(*,20)`.
 ///
 /// `*` means an open trim bound and maps to an infinite value; callers clamp
@@ -45,11 +58,8 @@ pub fn parse_subset(value: &str) -> Result<(SubsetAxis, SubsetSpec), Error> {
     if !value.ends_with(')') {
         return Err(invalid());
     }
-    let axis = match value[..open].trim().to_ascii_lowercase().as_str() {
-        "x" | "long" | "lon" | "e" | "i" => SubsetAxis::X,
-        "y" | "lat" | "n" | "j" => SubsetAxis::Y,
-        other => return Err(Error::InvalidAxisLabel(other.to_string())),
-    };
+    let label = value[..open].trim();
+    let axis = axis_labelled(label).ok_or_else(|| Error::InvalidAxisLabel(label.to_string()))?;
     let bounds: Vec<&str> = value[open + 1..value.len() - 1]
         .split(',')
         .map(str::trim)
@@ -72,6 +82,137 @@ pub fn parse_subset(value: &str) -> Result<(SubsetAxis, SubsetSpec), Error> {
     Ok((axis, spec))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AxisScale {
+    Factor(f64),
+    Size(f64),
+}
+
+impl AxisScale {
+    fn scaled(self, size: f64) -> f64 {
+        match self {
+            AxisScale::Factor(factor) => (size * factor).round().max(1.0),
+            AxisScale::Size(size) => size,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Scaling {
+    pub x: AxisScale,
+    pub y: AxisScale,
+}
+
+impl Scaling {
+    pub fn scaled_size(&self, [columns, rows]: [f64; 2]) -> [f64; 2] {
+        [self.x.scaled(columns), self.y.scaled(rows)]
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum ScalingError {
+    AxisUndefined(String),
+    InvalidFactor(String),
+    InvalidExtent(String),
+}
+
+impl ScalingError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            ScalingError::AxisUndefined(_) => "ScaleAxisUndefined",
+            ScalingError::InvalidFactor(_) => "InvalidScaleFactor",
+            ScalingError::InvalidExtent(_) => "InvalidExtent",
+        }
+    }
+}
+
+impl std::fmt::Display for ScalingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ScalingError::AxisUndefined(axis) => {
+                write!(f, "axis {axis} is unknown or listed twice")
+            }
+            ScalingError::InvalidFactor(factor) => {
+                write!(f, "a scale factor must be a positive number, got {factor}")
+            }
+            ScalingError::InvalidExtent(extent) => write!(
+                f,
+                "a size must be a positive whole number and an extent low:high, got {extent}"
+            ),
+        }
+    }
+}
+
+pub const SCALING_PARAMETERS: [&str; 4] = ["scalefactor", "scaleaxes", "scalesize", "scaleextent"];
+
+pub fn parse_scaling(parameter: &str, value: &str) -> Result<Scaling, ScalingError> {
+    match parameter {
+        "scalefactor" => {
+            let factor = scale_factor(value)?;
+            Ok(Scaling {
+                x: factor,
+                y: factor,
+            })
+        }
+        "scaleaxes" => parse_axis_scales(value, scale_factor),
+        "scalesize" => parse_axis_scales(value, |size| {
+            let invalid = || ScalingError::InvalidExtent(size.to_string());
+            let cells: u32 = size.trim().parse().map_err(|_| invalid())?;
+            if cells == 0 {
+                return Err(invalid());
+            }
+            Ok(AxisScale::Size(f64::from(cells)))
+        }),
+        "scaleextent" => parse_axis_scales(value, |extent| {
+            let invalid = || ScalingError::InvalidExtent(extent.to_string());
+            let (low, high) = extent.split_once(':').ok_or_else(invalid)?;
+            let low: i32 = low.trim().parse().map_err(|_| invalid())?;
+            let high: i32 = high.trim().parse().map_err(|_| invalid())?;
+            if low > high {
+                return Err(invalid());
+            }
+            Ok(AxisScale::Size(f64::from(high) - f64::from(low) + 1.0))
+        }),
+        _ => unreachable!("{parameter} is not in SCALING_PARAMETERS"),
+    }
+}
+
+fn scale_factor(text: &str) -> Result<AxisScale, ScalingError> {
+    text.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|factor| factor.is_finite() && *factor > 0.0)
+        .map(AxisScale::Factor)
+        .ok_or_else(|| ScalingError::InvalidFactor(text.to_string()))
+}
+
+fn parse_axis_scales(
+    value: &str,
+    parse_scale: fn(&str) -> Result<AxisScale, ScalingError>,
+) -> Result<Scaling, ScalingError> {
+    let mut x = None;
+    let mut y = None;
+    for item in value.split(',') {
+        let undefined = || ScalingError::AxisUndefined(item.to_string());
+        let (label, scale) = item
+            .trim()
+            .strip_suffix(')')
+            .and_then(|item| item.split_once('('))
+            .ok_or_else(undefined)?;
+        let slot = match axis_labelled(label.trim()).ok_or_else(undefined)? {
+            SubsetAxis::X => &mut x,
+            SubsetAxis::Y => &mut y,
+        };
+        if slot.replace(parse_scale(scale)?).is_some() {
+            return Err(undefined());
+        }
+    }
+    Ok(Scaling {
+        x: x.unwrap_or(AxisScale::Factor(1.0)),
+        y: y.unwrap_or(AxisScale::Factor(1.0)),
+    })
+}
+
 /// EPSG-style CRS string (`EPSG:4326`) to an OGC CRS URI for srsName.
 fn crs_uri(crs: &str) -> String {
     match crs.strip_prefix("EPSG:") {
@@ -81,7 +222,7 @@ fn crs_uri(crs: &str) -> String {
 }
 
 /// Generate a WCS 2.0.1 GetCapabilities XML document.
-pub fn wcs_capabilities_xml(title: &str, coverage_ids: &[&str]) -> String {
+pub fn wcs_capabilities_xml(title: &str, coverage_ids: &[&str], epsg_codes: &[u16]) -> String {
     let mut xml = String::new();
     xml.push_str(r#"<?xml version="1.0" encoding="UTF-8"?>"#);
     xml.push('\n');
@@ -98,9 +239,24 @@ pub fn wcs_capabilities_xml(title: &str, coverage_ids: &[&str]) -> String {
     xml.push_str(&format!("    <ows:Title>{title}</ows:Title>\n"));
     xml.push_str("    <ows:ServiceType>OGC WCS</ows:ServiceType>\n");
     xml.push_str("    <ows:ServiceTypeVersion>2.0.1</ows:ServiceTypeVersion>\n");
+    for profile in WCS_PROFILES {
+        xml.push_str(&format!("    <ows:Profile>{profile}</ows:Profile>\n"));
+    }
     xml.push_str("  </ows:ServiceIdentification>\n");
     xml.push_str("  <wcs:ServiceMetadata>\n");
     xml.push_str("    <wcs:formatSupported>image/tiff</wcs:formatSupported>\n");
+    xml.push_str("    <wcs:Extension>\n");
+    xml.push_str(&format!(
+        "      <wcscrs:CrsMetadata xmlns:wcscrs=\"{WCS_CRS_NAMESPACE}\">\n"
+    ));
+    for code in epsg_codes {
+        xml.push_str(&format!(
+            "        <wcscrs:crsSupported>{}</wcscrs:crsSupported>\n",
+            crs_uri(&format!("EPSG:{code}"))
+        ));
+    }
+    xml.push_str("      </wcscrs:CrsMetadata>\n");
+    xml.push_str("    </wcs:Extension>\n");
     xml.push_str("  </wcs:ServiceMetadata>\n");
     xml.push_str("  <wcs:Contents>\n");
     for id in coverage_ids {
@@ -205,7 +361,8 @@ pub fn ows_exception_xml(ows_namespace: &str, code: &str, locator: &str, message
     ));
     xml.push('\n');
     xml.push_str(&format!(
-        "  <ows:Exception exceptionCode=\"{code}\" locator=\"{locator}\">\n"
+        "  <ows:Exception exceptionCode=\"{code}\" locator=\"{}\">\n",
+        crate::xml::escape(locator)
     ));
     xml.push_str(&format!(
         "    <ows:ExceptionText>{}</ows:ExceptionText>\n",
@@ -290,13 +447,6 @@ impl WcsGetCoverageRequest {
         if self.coverage_id.is_empty() {
             return Err(Error::InvalidRequest("coverage_id is required".to_string()));
         }
-        if let Some(sf) = self.scale_factor {
-            if sf <= 0.0 || !sf.is_finite() {
-                return Err(Error::InvalidRequest(
-                    "scale_factor must be positive and finite".to_string(),
-                ));
-            }
-        }
         Ok(())
     }
 }
@@ -313,7 +463,6 @@ mod tests {
             subset_x: None,
             subset_y: None,
             subset_time: None,
-            scale_factor: None,
             range_subset: None,
             interpolation: None,
         };
@@ -335,7 +484,6 @@ mod tests {
                 high: 50.0,
             }),
             subset_time: None,
-            scale_factor: None,
             range_subset: None,
             interpolation: None,
         };
@@ -371,8 +519,50 @@ mod tests {
     }
 
     #[test]
+    fn each_scaling_parameter_gives_the_size_of_the_grid() {
+        for (parameter, value, expected) in [
+            ("scalefactor", "2.0", [200.0, 100.0]),
+            ("scalefactor", "0.5", [50.0, 25.0]),
+            ("scalefactor", "0.001", [1.0, 1.0]),
+            ("scaleaxes", "i(3.5),j(0.5)", [350.0, 25.0]),
+            ("scaleaxes", "Lat(2)", [100.0, 100.0]),
+            ("scalesize", "x(500),y(400)", [500.0, 400.0]),
+            ("scalesize", "j(7)", [100.0, 7.0]),
+            ("scaleextent", "i(10:20),j(-5:5)", [11.0, 11.0]),
+        ] {
+            let scaling = parse_scaling(parameter, value).unwrap();
+            assert_eq!(
+                scaling.scaled_size([100.0, 50.0]),
+                expected,
+                "{parameter}={value}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unreadable_scaling_has_the_exception_code_of_the_extension() {
+        for (parameter, value, code) in [
+            ("scalefactor", "0", "InvalidScaleFactor"),
+            ("scalefactor", "-1", "InvalidScaleFactor"),
+            ("scalefactor", "inf", "InvalidScaleFactor"),
+            ("scalefactor", "half", "InvalidScaleFactor"),
+            ("scaleaxes", "i(0)", "InvalidScaleFactor"),
+            ("scaleaxes", "time(2)", "ScaleAxisUndefined"),
+            ("scalesize", "i(0)", "InvalidExtent"),
+            ("scalesize", "i(1.5)", "InvalidExtent"),
+            ("scalesize", "i(5),x(6)", "ScaleAxisUndefined"),
+            ("scalesize", "500", "ScaleAxisUndefined"),
+            ("scaleextent", "i(20:10)", "InvalidExtent"),
+            ("scaleextent", "i(20)", "InvalidExtent"),
+        ] {
+            let error = parse_scaling(parameter, value).unwrap_err();
+            assert_eq!(error.code(), code, "{parameter}={value}");
+        }
+    }
+
+    #[test]
     fn test_wcs_capabilities_lists_coverages() {
-        let xml = wcs_capabilities_xml("Test", &["dem", "temp"]);
+        let xml = wcs_capabilities_xml("Test", &["dem", "temp"], &[4326, 3857]);
         assert!(xml.contains("<wcs:CoverageId>dem</wcs:CoverageId>"));
         assert!(xml.contains("<wcs:CoverageId>temp</wcs:CoverageId>"));
         assert!(xml.contains("version=\"2.0.1\""));
@@ -423,7 +613,6 @@ mod tests {
             subset_x: None,
             subset_y: None,
             subset_time: None,
-            scale_factor: None,
             range_subset: None,
             interpolation: None,
         };

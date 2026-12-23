@@ -1,7 +1,8 @@
 //! Axum request handlers for WMS, WFS, WMTS, WCS, and OGC API Features.
 
 use crate::caller::Caller;
-use crate::coverage::{CoverageError, bbox_of, crop};
+use crate::coverage::CoverageError;
+use crate::coverage_crs::{SUPPORTED_EPSG_CODES, converted_bounds, supported_epsg_code, transform};
 use crate::openapi::{OPENAPI_MEDIA_TYPE, openapi_document};
 use crate::render::{Crs, bbox_to_4326, build_layer, parse_crs, project_feature, resolve_style};
 use crate::source::{Collection, FeatureQuery, SourceError};
@@ -11,14 +12,18 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use fenestra_core::crs::{EPSG_3857, EPSG_4326};
 use fenestra_core::mvt::mvt_features;
-use fenestra_core::renderer::{render_map, symbol_overhang_pixels};
+use fenestra_core::renderer::{
+    feature_indices_at_pixel, pointer_tolerance_pixels, render_map, symbol_overhang_pixels,
+};
 use fenestra_core::xml::{OWS_1_1_NAMESPACE, OWS_2_0_NAMESPACE};
 use fenestra_core::{
     BboxFilter, CollectionInfo, ConformanceDeclaration, DESCRIBE_FEATURE_TYPE_FORMAT, Error,
-    Feature, FeatureTypeSchema, GEOJSON_OUTPUT_FORMAT, LandingPage, Link, ServiceConfig, Style,
-    TRANSPARENT_BACKGROUND, WHITE_BACKGROUND, WmsGetMapRequest, WmtsGetTileRequest,
-    describe_feature_type_xml, features_bbox, paginate_features, parse_sld, sld_to_symbology,
-    wfs_hits_xml, wmts_capabilities_xml,
+    FEATURE_INFO_FORMATS, FEATURE_INFO_JSON, FEATURE_INFO_TEXT, Feature, FeatureTypeSchema,
+    GEOJSON_OUTPUT_FORMAT, LandingPage, Link, Queryable, QueryablesDocument, SCALING_PARAMETERS,
+    ServiceConfig, Style, TRANSPARENT_BACKGROUND, WHITE_BACKGROUND, WmsGetMapRequest,
+    WmtsGetTileRequest, cql2_text_to_json, describe_feature_type_xml, features_bbox,
+    paginate_features, parse_scaling, parse_sld, sld_to_symbology, wfs_hits_xml,
+    wms_1_1_exception_xml, wms_1_3_exception_xml, wmts_capabilities_xml,
 };
 use jung_mvt::{DEFAULT_EXTENT, MVT_MEDIA_TYPE, MvtLayer, encode_tile};
 use serde::Serialize;
@@ -63,6 +68,10 @@ impl Kvp {
             .filter(|s| !s.is_empty())
     }
 
+    fn get_or_empty(&self, key: &str) -> Option<&str> {
+        self.0.get(key).map(String::as_str)
+    }
+
     fn first(&self, keys: &[&str]) -> Option<&str> {
         keys.iter().find_map(|k| self.get(k))
     }
@@ -93,6 +102,7 @@ fn not_found(msg: impl std::fmt::Display) -> Response {
 fn source_error(err: SourceError) -> Response {
     match err {
         SourceError::NotFound(what) => not_found(format!("{what} not found")),
+        SourceError::InvalidQuery(msg) => bad_request(msg),
         SourceError::Upstream(msg) => upstream_error(msg),
     }
 }
@@ -156,7 +166,14 @@ fn drawn_area(
 fn within(bbox: BboxFilter) -> FeatureQuery {
     FeatureQuery {
         bbox: Some(bbox),
-        limit: None,
+        ..FeatureQuery::default()
+    }
+}
+
+fn one_feature() -> FeatureQuery {
+    FeatureQuery {
+        limit: Some(1),
+        ..FeatureQuery::default()
     }
 }
 
@@ -246,6 +263,7 @@ pub async fn wms(
             ))
         }
         "GetMap" => render_getmap(&state, &caller, &kvp).await,
+        "GetFeatureInfo" => feature_info(&state, &caller, &kvp).await,
         other => bad_request(format!("Unsupported WMS request: {other}")),
     }
 }
@@ -288,11 +306,22 @@ fn requested_styles(kvp: &Kvp, layers: &[&str]) -> Result<Vec<Style>, Error> {
 
 const MAX_IMAGE_SIDE: u32 = 4096;
 
-async fn render_getmap(state: &AppState, caller: &Caller, kvp: &Kvp) -> Response {
+struct RequestedMap {
+    image: WmsGetMapRequest,
+    crs: Crs,
+    bbox: [f64; 4],
+}
+
+fn is_wms_1_3(kvp: &Kvp) -> bool {
+    kvp.get("version") == Some("1.3.0")
+}
+
+fn requested_map(kvp: &Kvp) -> Result<RequestedMap, Error> {
     if kvp.get("sld").is_some() {
-        return bad_request("SLD by URL is not supported, send the document in SLD_BODY");
+        return Err(Error::InvalidRequest(
+            "SLD by URL is not supported, send the document in SLD_BODY".to_string(),
+        ));
     }
-    let layers = kvp.get("layers").unwrap_or("").to_string();
     let width: u32 = kvp.get("width").and_then(|s| s.parse().ok()).unwrap_or(256);
     let height: u32 = kvp
         .get("height")
@@ -300,27 +329,50 @@ async fn render_getmap(state: &AppState, caller: &Caller, kvp: &Kvp) -> Response
         .unwrap_or(256);
     let image_sides = 1..=MAX_IMAGE_SIDE;
     if !image_sides.contains(&width) || !image_sides.contains(&height) {
-        return bad_request(format!(
+        return Err(Error::InvalidRequest(format!(
             "WIDTH and HEIGHT must be from 1 to {MAX_IMAGE_SIDE}, got {width}x{height}"
-        ));
+        )));
     }
     let crs_name = kvp.first(&["crs", "srs"]).unwrap_or(EPSG_4326);
-    let mut request_crs = match parse_crs(crs_name) {
-        Ok(crs) => crs,
-        Err(e) => return bad_request(e),
-    };
+    let mut request_crs = parse_crs(crs_name)?;
     // wms 1.3.0 is latitude first for EPSG:4326, wms 1.1.1 is longitude first
-    if kvp.get("version") == Some("1.3.0") && crs_name.eq_ignore_ascii_case(EPSG_4326) {
+    if is_wms_1_3(kvp) && crs_name.eq_ignore_ascii_case(EPSG_4326) {
         request_crs.latitude_first = true;
     }
-    let crs = request_crs.crs;
     let world = if request_crs.latitude_first {
         "-90,-180,90,180"
     } else {
         "-180,-90,180,90"
     };
+    let mut image = WmsGetMapRequest {
+        layers: kvp.get("layers").unwrap_or("").to_string(),
+        styles: kvp.get("styles").unwrap_or("").to_string(),
+        crs: request_crs.crs.epsg_name().to_string(),
+        bbox: kvp.get("bbox").unwrap_or(world).to_string(),
+        width,
+        height,
+        format: kvp.get("format").unwrap_or("image/png").to_string(),
+        background: WHITE_BACKGROUND,
+    };
+    let bbox = request_crs.x_first(image.parse_bbox()?);
+    image.bbox = bbox.map(|value| value.to_string()).join(",");
+    Ok(RequestedMap {
+        image,
+        crs: request_crs.crs,
+        bbox,
+    })
+}
 
-    let background = match map_background(kvp) {
+fn listed_names(names: &str) -> Vec<&str> {
+    names.split(',').filter(|name| !name.is_empty()).collect()
+}
+
+async fn render_getmap(state: &AppState, caller: &Caller, kvp: &Kvp) -> Response {
+    let mut map = match requested_map(kvp) {
+        Ok(map) => map,
+        Err(e) => return bad_request(e),
+    };
+    map.image.background = match map_background(kvp) {
         Ok(background) => background,
         Err(e) => {
             return ows_exception(
@@ -331,7 +383,7 @@ async fn render_getmap(state: &AppState, caller: &Caller, kvp: &Kvp) -> Response
             );
         }
     };
-    let layer_names: Vec<&str> = layers.split(',').filter(|s| !s.is_empty()).collect();
+    let layer_names = listed_names(&map.image.layers);
     let styles = match requested_styles(kvp, &layer_names) {
         Ok(styles) => styles,
         Err(e) => {
@@ -344,33 +396,201 @@ async fn render_getmap(state: &AppState, caller: &Caller, kvp: &Kvp) -> Response
         }
     };
 
-    let mut request = WmsGetMapRequest {
-        layers: layers.clone(),
-        styles: kvp.get("styles").unwrap_or("").to_string(),
-        crs: crs.epsg_name().to_string(),
-        bbox: kvp.get("bbox").unwrap_or(world).to_string(),
-        width,
-        height,
-        format: kvp.get("format").unwrap_or("image/png").to_string(),
-        background,
-    };
-    let bbox = match request.parse_bbox() {
-        Ok(b) => request_crs.x_first(b),
-        Err(e) => return bad_request(e),
-    };
-    request.bbox = bbox.map(|value| value.to_string()).join(",");
-
     let mut render_layers = Vec::new();
     for (name, style) in layer_names.into_iter().zip(styles) {
-        let area = drawn_area(bbox, crs, &request, symbol_overhang_pixels(&style));
+        let area = drawn_area(
+            map.bbox,
+            map.crs,
+            &map.image,
+            symbol_overhang_pixels(&style),
+        );
         let features = match state.source.features(caller, name, &within(area)).await {
             Ok(f) => f,
             Err(e) => return upstream_error(e),
         };
-        render_layers.push(build_layer(name, &features, crs, style));
+        render_layers.push(build_layer(name, &features, map.crs, style));
     }
 
-    png_response(render_map(&request, &render_layers))
+    png_response(render_map(&map.image, &render_layers))
+}
+
+fn wms_exception(
+    kvp: &Kvp,
+    status: StatusCode,
+    code: Option<&str>,
+    message: impl std::fmt::Display,
+) -> Response {
+    let message = message.to_string();
+    let (media_type, report) = if is_wms_1_3(kvp) {
+        ("text/xml", wms_1_3_exception_xml(code, &message))
+    } else {
+        (
+            "application/vnd.ogc.se_xml",
+            wms_1_1_exception_xml(code, &message),
+        )
+    };
+    (status, [("content-type", media_type)], report).into_response()
+}
+
+fn requested_pixel(kvp: &Kvp, image: &WmsGetMapRequest) -> Option<[u32; 2]> {
+    let coordinate = |keys: &[&str], side: u32| {
+        kvp.first(keys)
+            .and_then(|value| value.parse::<u32>().ok())
+            .filter(|pixel| *pixel < side)
+    };
+    Some([
+        coordinate(&["i", "x"], image.width)?,
+        coordinate(&["j", "y"], image.height)?,
+    ])
+}
+
+fn area_around_pixel(
+    map: &RequestedMap,
+    [column, row]: [u32; 2],
+    tolerance_pixels: f64,
+) -> BboxFilter {
+    let [min_x, min_y, max_x, max_y] = map.bbox;
+    let pixel_width = (max_x - min_x) / f64::from(map.image.width);
+    let pixel_height = (max_y - min_y) / f64::from(map.image.height);
+    let x = min_x + (f64::from(column) + 0.5) * pixel_width;
+    let y = max_y - (f64::from(row) + 0.5) * pixel_height;
+    norm_bbox(bbox_to_4326(
+        [
+            x - tolerance_pixels * pixel_width,
+            y - tolerance_pixels * pixel_height,
+            x + tolerance_pixels * pixel_width,
+            y + tolerance_pixels * pixel_height,
+        ],
+        map.crs,
+    ))
+}
+
+#[derive(Serialize)]
+struct FeatureInLayer {
+    layer: String,
+    #[serde(flatten)]
+    feature: Feature,
+}
+
+#[derive(Serialize)]
+struct FeatureInfo {
+    #[serde(rename = "type")]
+    collection_type: &'static str,
+    features: Vec<FeatureInLayer>,
+}
+
+fn feature_info_text(found: &[FeatureInLayer]) -> String {
+    let mut text = String::new();
+    for FeatureInLayer { layer, feature } in found {
+        let id = feature.id.as_deref().unwrap_or("");
+        text.push_str(&format!("layer: {layer}\nfeature: {id}\n"));
+        for (name, value) in feature.properties.as_object().into_iter().flatten() {
+            let value = value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_string);
+            text.push_str(&format!("  {name} = {value}\n"));
+        }
+    }
+    text
+}
+
+const MAX_FEATURE_COUNT: usize = 100;
+
+async fn feature_info(state: &AppState, caller: &Caller, kvp: &Kvp) -> Response {
+    let refused =
+        |code, message: String| wms_exception(kvp, StatusCode::BAD_REQUEST, code, message);
+    let map = match requested_map(kvp) {
+        Ok(map) => map,
+        Err(e) => {
+            let crs_code = if is_wms_1_3(kvp) {
+                "InvalidCRS"
+            } else {
+                "InvalidSRS"
+            };
+            let code = matches!(e, Error::UnsupportedCrs(_)).then_some(crs_code);
+            return refused(code, e.to_string());
+        }
+    };
+    let [min_x, min_y, max_x, max_y] = map.bbox;
+    if !map.bbox.iter().all(|value| value.is_finite()) || min_x >= max_x || min_y >= max_y {
+        return refused(
+            None,
+            "BBOX must have a minimum below its maximum on both axes".to_string(),
+        );
+    }
+    let info_format = kvp.get("info_format").unwrap_or(FEATURE_INFO_JSON);
+    if !FEATURE_INFO_FORMATS.contains(&info_format) {
+        return refused(
+            Some("InvalidFormat"),
+            format!(
+                "INFO_FORMAT must be one of {}, got {info_format}",
+                FEATURE_INFO_FORMATS.join(", ")
+            ),
+        );
+    }
+    let Some(pixel) = requested_pixel(kvp, &map.image) else {
+        return refused(
+            Some("InvalidPoint"),
+            format!(
+                "I and J (X and Y in WMS 1.1.1) must be a pixel of the {}x{} map",
+                map.image.width, map.image.height
+            ),
+        );
+    };
+    let layer_names = listed_names(kvp.get("query_layers").unwrap_or(""));
+    if layer_names.is_empty() {
+        return refused(None, "QUERY_LAYERS is required".to_string());
+    }
+    let styles = match requested_styles(kvp, &layer_names) {
+        Ok(styles) => styles,
+        Err(e) => return refused(None, e.to_string()),
+    };
+    // wms gives FEATURE_COUNT the default of 1 when it is not a positive integer
+    let feature_count = kvp
+        .get("feature_count")
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|count| *count > 0)
+        .unwrap_or(1)
+        .min(MAX_FEATURE_COUNT);
+
+    let mut found = Vec::new();
+    for (name, style) in layer_names.into_iter().zip(styles) {
+        let area = area_around_pixel(&map, pixel, pointer_tolerance_pixels(&style));
+        let features = match state.source.features(caller, name, &within(area)).await {
+            Ok(features) => features,
+            Err(e @ SourceError::NotFound(_)) => {
+                return wms_exception(kvp, StatusCode::NOT_FOUND, Some("LayerNotDefined"), e);
+            }
+            Err(e) => return wms_exception(kvp, StatusCode::BAD_GATEWAY, None, e),
+        };
+        let layer = build_layer(name, &features, map.crs, style);
+        let hits = match feature_indices_at_pixel(&map.image, &layer, pixel) {
+            Ok(hits) => hits,
+            Err(e) => return refused(None, e.to_string()),
+        };
+        found.extend(
+            hits.into_iter()
+                .take(feature_count)
+                .map(|index| FeatureInLayer {
+                    layer: name.to_string(),
+                    feature: features[index].clone(),
+                }),
+        );
+    }
+    if info_format == FEATURE_INFO_TEXT {
+        return (
+            [("content-type", FEATURE_INFO_TEXT)],
+            feature_info_text(&found),
+        )
+            .into_response();
+    }
+    json_response(
+        FEATURE_INFO_JSON,
+        &FeatureInfo {
+            collection_type: "FeatureCollection",
+            features: found,
+        },
+    )
 }
 
 // ─── WFS ─────────────────────────────────────────────────────────────────────
@@ -449,11 +669,7 @@ async fn describe_feature_type(state: &AppState, caller: &Caller, kvp: &Kvp) -> 
     };
 
     let names: Vec<String> = selected.iter().map(|c| c.id.clone()).collect();
-    let one_feature = FeatureQuery {
-        bbox: None,
-        limit: Some(1),
-    };
-    let samples = match per_layer(state, caller, &names, &one_feature, first_of).await {
+    let samples = match per_layer(state, caller, &names, &one_feature(), first_of).await {
         Ok(samples) => samples,
         Err(e) => return upstream_exception(e),
     };
@@ -539,7 +755,10 @@ async fn get_feature(state: &AppState, caller: &Caller, kvp: &Kvp) -> Response {
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
     let query = match kvp.get("bbox").map(parse_wfs_bbox).transpose() {
-        Ok(bbox) => FeatureQuery { bbox, limit: None },
+        Ok(bbox) => FeatureQuery {
+            bbox,
+            ..FeatureQuery::default()
+        },
         Err(e) => {
             return ows_exception(StatusCode::BAD_REQUEST, "InvalidParameterValue", "bbox", e);
         }
@@ -702,6 +921,12 @@ fn coverage_error_response(err: CoverageError) -> Response {
             "coverageId",
             format!("coverage {id} not found"),
         ),
+        CoverageError::TooLarge(reason) => wcs_exception(
+            StatusCode::BAD_REQUEST,
+            "InvalidParameterValue",
+            "request",
+            reason,
+        ),
         other => wcs_exception(
             StatusCode::INTERNAL_SERVER_ERROR,
             "NoApplicableCode",
@@ -738,10 +963,19 @@ pub async fn wcs(
             let ids = state.coverages.ids();
             let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
             let title = fenestra_core::ServiceConfig::default().title;
-            xml_response(fenestra_core::wcs_capabilities_xml(&title, &refs))
+            xml_response(fenestra_core::wcs_capabilities_xml(
+                &title,
+                &refs,
+                &SUPPORTED_EPSG_CODES,
+            ))
         }
         "DescribeCoverage" => describe_coverage(&state, &kvp),
-        "GetCoverage" => get_coverage(&state, &kvp, &subsets),
+        "GetCoverage" => {
+            // tokio answers no other request on a thread that is busy resampling
+            tokio::task::spawn_blocking(move || get_coverage(&state, &kvp, &subsets))
+                .await
+                .expect("coverage task")
+        }
         other => wcs_exception(
             StatusCode::BAD_REQUEST,
             "OperationNotSupported",
@@ -789,34 +1023,72 @@ fn get_coverage(state: &AppState, kvp: &Kvp, subsets: &[String]) -> Response {
             format!("unsupported format {format}, only image/tiff"),
         );
     }
-    for unsupported in ["scalefactor", "scaleaxes", "scalesize", "interpolation"] {
-        if kvp.get(unsupported).is_some() {
+    if kvp.get("interpolation").is_some() {
+        return wcs_exception(
+            StatusCode::BAD_REQUEST,
+            "InvalidParameterValue",
+            "interpolation",
+            "interpolation is not supported, cells are resampled by nearest neighbour",
+        );
+    }
+    let mut scalings = SCALING_PARAMETERS
+        .iter()
+        .filter_map(|parameter| Some((*parameter, kvp.get_or_empty(parameter)?)));
+    let scaling = match (scalings.next(), scalings.next()) {
+        (None, _) => None,
+        (Some((parameter, value)), None) => match parse_scaling(parameter, value) {
+            Ok(scaling) => Some(scaling),
+            Err(e) => return wcs_exception(StatusCode::NOT_FOUND, e.code(), value, e),
+        },
+        (Some((first, _)), Some((second, _))) => {
             return wcs_exception(
                 StatusCode::BAD_REQUEST,
                 "InvalidParameterValue",
-                unsupported,
-                format!("{unsupported} is not supported"),
+                second,
+                format!("{first} and {second} cannot be combined"),
             );
         }
-    }
+    };
 
-    let (raster, meta) = match state.coverages.read(coverage_id) {
+    let coverage = match state.coverages.read(coverage_id) {
         Ok(v) => v,
         Err(e) => return coverage_error_response(e),
     };
-    let native_crs = crate::coverage::crs_string(meta.epsg);
-    for crs_param in ["subsettingcrs", "outputcrs"] {
-        if let Some(crs) = kvp.get(crs_param)
-            && !crs_matches(&native_crs, crs)
-        {
-            return wcs_exception(
-                StatusCode::BAD_REQUEST,
-                "InvalidParameterValue",
-                crs_param,
-                format!("unsupported CRS {crs}, native CRS is {native_crs}"),
-            );
+    let native = coverage.epsg;
+    let requested_epsg = |parameter: &str, code: &str| {
+        let Some(crs) = kvp.get_or_empty(parameter) else {
+            return Ok(None);
+        };
+        if crs_matches(&format!("EPSG:{native}"), crs) {
+            return Ok(Some(native));
         }
-    }
+        supported_epsg_code(crs).map(Some).ok_or_else(|| {
+            Box::new(wcs_exception(
+                StatusCode::NOT_FOUND,
+                code,
+                crs,
+                format!("CRS {crs} is not supported"),
+            ))
+        })
+    };
+    let subsetting_epsg = match requested_epsg("subsettingcrs", "SubsettingCrs-NotSupported") {
+        Ok(epsg) => epsg.unwrap_or(native),
+        Err(response) => return *response,
+    };
+    let output_epsg = match requested_epsg("outputcrs", "OutputCrs-NotSupported") {
+        Ok(epsg) => epsg.unwrap_or(subsetting_epsg),
+        Err(response) => return *response,
+    };
+    let no_transform = |crs: u16| {
+        wcs_exception(
+            StatusCode::NOT_FOUND,
+            "CrsMismatch",
+            &format!("EPSG:{crs}"),
+            format!(
+                "coverage {coverage_id} cannot be converted between EPSG:{native} and EPSG:{crs}"
+            ),
+        )
+    };
 
     let mut request = fenestra_core::WcsGetCoverageRequest {
         coverage_id: coverage_id.to_string(),
@@ -824,7 +1096,6 @@ fn get_coverage(state: &AppState, kvp: &Kvp, subsets: &[String]) -> Response {
         subset_x: None,
         subset_y: None,
         subset_time: None,
-        scale_factor: None,
         range_subset: None,
         interpolation: None,
     };
@@ -866,20 +1137,70 @@ fn get_coverage(state: &AppState, kvp: &Kvp, subsets: &[String]) -> Response {
         );
     }
 
-    let bbox = request.effective_bbox(&bbox_of(&raster, &meta));
-    let (out_raster, out_meta) = match crop(&raster, &meta, bbox) {
+    let bbox = if subsets.is_empty() || subsetting_epsg == native {
+        request.effective_bbox(&coverage.bounds)
+    } else {
+        let (Ok(from_native), Ok(to_native)) = (
+            transform(native, subsetting_epsg),
+            transform(subsetting_epsg, native),
+        ) else {
+            return no_transform(subsetting_epsg);
+        };
+        let Some(full) = converted_bounds(&from_native, coverage.bounds) else {
+            return no_transform(subsetting_epsg);
+        };
+        let [min_x, min_y, max_x, max_y] = request.effective_bbox(&full);
+        let subset = [
+            if min_x.is_finite() { min_x } else { full[0] },
+            if min_y.is_finite() { min_y } else { full[1] },
+            if max_x.is_finite() { max_x } else { full[2] },
+            if max_y.is_finite() { max_y } else { full[3] },
+        ];
+        if subset[0] > subset[2] || subset[1] > subset[3] {
+            return wcs_exception(
+                StatusCode::NOT_FOUND,
+                "InvalidSubsetting",
+                "subset",
+                "subset low exceeds high",
+            );
+        }
+        let Some(bbox) = converted_bounds(&to_native, subset) else {
+            return no_transform(subsetting_epsg);
+        };
+        bbox
+    };
+    let mut answer = match coverage.cropped(bbox) {
         Ok(v) => v,
         Err(e) => return wcs_exception(StatusCode::NOT_FOUND, "InvalidSubsetting", "subset", e),
     };
-    let mut bytes = Vec::new();
-    match terrano_core::write_geotiff(&out_raster, &out_meta, &mut bytes) {
-        Ok(()) => tiff_response(bytes),
-        Err(e) => wcs_exception(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "NoApplicableCode",
-            "coverageId",
-            e,
-        ),
+
+    let mut grid = answer.grid();
+    let mut to_native = None;
+    if output_epsg != native {
+        let (Ok(forward), Ok(inverse)) = (
+            transform(native, output_epsg),
+            transform(output_epsg, native),
+        ) else {
+            return no_transform(output_epsg);
+        };
+        let Some(reprojected) = grid.reprojected(native, output_epsg, &forward) else {
+            return no_transform(output_epsg);
+        };
+        grid = reprojected;
+        to_native = Some(inverse);
+    }
+    if let Some(scaling) = scaling {
+        [grid.columns, grid.rows] = scaling.scaled_size([grid.columns, grid.rows]);
+    }
+    if scaling.is_some() || to_native.is_some() {
+        answer = match answer.resampled(&grid, output_epsg, to_native.as_ref()) {
+            Ok(resampled) => resampled,
+            Err(e) => return coverage_error_response(e),
+        };
+    }
+    match answer.to_geotiff() {
+        Ok(bytes) => tiff_response(bytes),
+        Err(e) => coverage_error_response(e),
     }
 }
 
@@ -900,6 +1221,9 @@ fn link(href: String, rel: &str, media_type: &str, title: &str) -> Link {
     }
 }
 
+const QUERYABLES_RELATION: &str = "http://www.opengis.net/def/rel/ogc/1.0/queryables";
+const QUERYABLES_MEDIA_TYPE: &str = "application/schema+json";
+
 fn collection_info(collection: &Collection, base_url: &str) -> CollectionInfo {
     let self_href = format!("{base_url}/ogc/collections/{}", collection.id);
     CollectionInfo {
@@ -907,13 +1231,19 @@ fn collection_info(collection: &Collection, base_url: &str) -> CollectionInfo {
         title: collection.title.clone(),
         description: format!("Ptolemy dataset {}", collection.id),
         item_type: "feature".to_string(),
-        crs: vec!["http://www.opengis.net/def/crs/OGC/1.3/CRS84".to_string()],
+        crs: vec![CRS84.to_string()],
         links: vec![
             link(
                 self_href.clone(),
                 "self",
                 "application/json",
                 &collection.title,
+            ),
+            link(
+                format!("{self_href}/queryables"),
+                QUERYABLES_RELATION,
+                QUERYABLES_MEDIA_TYPE,
+                "Properties a filter can use",
             ),
             link(
                 format!("{self_href}/items"),
@@ -943,7 +1273,7 @@ pub async fn landing(State(state): State<AppState>) -> Response {
 }
 
 pub async fn conformance() -> Response {
-    Json(ConformanceDeclaration::ogc_api_features_core()).into_response()
+    Json(ConformanceDeclaration::ogc_api_features()).into_response()
 }
 
 pub async fn collections(
@@ -985,23 +1315,96 @@ pub async fn collection(
     }
 }
 
+pub async fn queryables(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+) -> Response {
+    let collections = match state.source.collections(&caller).await {
+        Ok(collections) => collections,
+        Err(e) => return source_error(e),
+    };
+    let Some(collection) = collections.into_iter().find(|c| c.id == id) else {
+        return not_found(format!("collection {id} not found"));
+    };
+    let mut queryables = match state.source.declared_queryables(&caller, &id).await {
+        Ok(queryables) => queryables,
+        Err(e) => return source_error(e),
+    };
+    if queryables.is_empty() {
+        let sample = match state.source.features(&caller, &id, &one_feature()).await {
+            Ok(features) => first_of(features),
+            Err(e) => return source_error(e),
+        };
+        queryables = sample
+            .as_ref()
+            .map(Queryable::of_properties)
+            .unwrap_or_default();
+    }
+    json_response(
+        QUERYABLES_MEDIA_TYPE,
+        &QueryablesDocument::new(
+            format!("{}/ogc/collections/{id}/queryables", state.base_url),
+            collection.title,
+            &collection.geometry_type,
+            queryables,
+        ),
+    )
+}
+
 /// A page URL for the items of a collection. The bbox is the parsed one, so a
 /// query string cannot travel through a link untouched.
-fn items_href(
-    base_url: &str,
-    id: &str,
-    limit: usize,
-    offset: usize,
-    bbox: Option<&BboxFilter>,
-) -> String {
-    let mut href = format!("{base_url}/ogc/collections/{id}/items?limit={limit}&offset={offset}");
-    if let Some(b) = bbox {
+fn items_href(items_url: &str, limit: usize, offset: usize, kvp: &Kvp) -> String {
+    let mut href = format!("{items_url}?limit={limit}&offset={offset}");
+    if let Some(b) = kvp.get("bbox").and_then(BboxFilter::parse) {
+        let b = norm_bbox([b.min_x, b.min_y, b.max_x, b.max_y]);
         href.push_str(&format!(
             "&bbox={},{},{},{}",
             b.min_x, b.min_y, b.max_x, b.max_y
         ));
     }
+    let mut filters = form_urlencoded::Serializer::new(String::new());
+    for name in ["datetime", "filter", "filter-lang", "filter-crs"] {
+        if let Some(value) = kvp.get(name) {
+            filters.append_pair(name, value);
+        }
+    }
+    let filters = filters.finish();
+    if !filters.is_empty() {
+        href.push_str(&format!("&{filters}"));
+    }
     href
+}
+
+pub(crate) const FILTER_LANGUAGES: [&str; 2] = ["cql2-text", "cql2-json"];
+pub(crate) const CRS84: &str = "http://www.opengis.net/def/crs/OGC/1.3/CRS84";
+
+fn requested_filter(kvp: &Kvp) -> Result<Option<serde_json::Value>, Error> {
+    let language = kvp
+        .get_or_empty("filter-lang")
+        .unwrap_or(FILTER_LANGUAGES[0]);
+    if !FILTER_LANGUAGES.contains(&language) {
+        return Err(Error::InvalidRequest(format!(
+            "filter-lang must be one of {}, got {language}",
+            FILTER_LANGUAGES.join(", ")
+        )));
+    }
+    if let Some(crs) = kvp.get_or_empty("filter-crs")
+        && crs != CRS84
+    {
+        return Err(Error::InvalidRequest(format!(
+            "filter-crs must be {CRS84}, got {crs}"
+        )));
+    }
+    let Some(filter) = kvp.get_or_empty("filter") else {
+        return Ok(None);
+    };
+    if language == "cql2-text" {
+        return cql2_text_to_json(filter).map(Some);
+    }
+    serde_json::from_str(filter)
+        .map(Some)
+        .map_err(|e| Error::InvalidRequest(format!("filter is not readable JSON: {e}")))
 }
 
 pub async fn items(
@@ -1027,13 +1430,23 @@ pub async fn items(
         None => None,
     };
 
-    let query = FeatureQuery { bbox, limit: None };
+    let cql2_json = match requested_filter(&kvp) {
+        Ok(filter) => filter,
+        Err(e) => return bad_request(e),
+    };
+    let query = FeatureQuery {
+        bbox,
+        datetime: kvp.get_or_empty("datetime").map(str::to_string),
+        cql2_json,
+        limit: None,
+    };
     let features = match state.source.features(&caller, &id, &query).await {
         Ok(f) => f,
         Err(e) => return source_error(e),
     };
     let mut page = paginate_features(&features, offset, limit);
-    let href = |offset| items_href(&state.base_url, &id, limit, offset, query.bbox.as_ref());
+    let items_url = format!("{}/ogc/collections/{id}/items", state.base_url);
+    let href = |offset| items_href(&items_url, limit, offset, &kvp);
     page.links = vec![link(
         href(offset),
         "self",

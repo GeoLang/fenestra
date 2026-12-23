@@ -13,6 +13,7 @@ const WFS_NAMESPACE: &str = "http://www.opengis.net/wfs/2.0";
 const WMTS_NAMESPACE: &str = "http://www.opengis.net/wmts/1.0";
 const WCS_NAMESPACE: &str = "http://www.opengis.net/wcs/2.0";
 const OWS_1_1_NAMESPACE: &str = "http://www.opengis.net/ows/1.1";
+const OWS_2_0_NAMESPACE: &str = "http://www.opengis.net/ows/2.0";
 const XSI_NAMESPACE: &str = "http://www.w3.org/2001/XMLSchema-instance";
 const XSD_NAMESPACE: &str = "http://www.w3.org/2001/XMLSchema";
 
@@ -104,8 +105,19 @@ fn wms_service_and_request_point_at_the_public_url() {
         text(descendant(get_map, WMS_NAMESPACE, "Format")),
         "image/png"
     );
-    // no GetFeatureInfo implementation, so it must not be advertised
-    assert!(descendants(request, WMS_NAMESPACE, "GetFeatureInfo").is_empty());
+    let feature_info = descendant(request, WMS_NAMESPACE, "GetFeatureInfo");
+    let formats: Vec<String> = descendants(feature_info, WMS_NAMESPACE, "Format")
+        .into_iter()
+        .map(text)
+        .collect();
+    assert_eq!(formats, ["application/json", "text/plain"]);
+
+    let layer_name = descendants(root, WMS_NAMESPACE, "Name")
+        .into_iter()
+        .find(|name| text(*name) == "demo_parcels")
+        .expect("named layer");
+    let layer = layer_name.parent().unwrap();
+    assert_eq!(layer.attribute("queryable"), Some("1"));
 }
 
 #[test]
@@ -397,11 +409,29 @@ fn wmts_layer_has_the_style_format_and_extent_clients_require() {
 
 #[test]
 fn wcs_root_declares_its_namespace_and_schema() {
-    let xml = wcs_capabilities_xml("Fenestra OGC Server", &["dem"]);
+    let xml = wcs_capabilities_xml("Fenestra OGC Server", &["dem"], &[4326, 3857]);
     let document = Document::parse(&xml).expect("well formed WCS capabilities");
     let root = document.root_element();
     assert_eq!(root.tag_name().name(), "Capabilities");
     assert_eq!(root.tag_name().namespace(), Some(WCS_NAMESPACE));
     assert!(schema_location(&document, WCS_NAMESPACE).ends_with("wcsAll.xsd"));
     assert_eq!(text(descendant(root, WCS_NAMESPACE, "CoverageId")), "dem");
+
+    let profiles = descendants(root, OWS_2_0_NAMESPACE, "Profile");
+    assert!(profiles.iter().any(|profile| {
+        text(*profile) == "http://www.opengis.net/spec/WCS_service-extension_crs/1.0/conf/crs"
+    }));
+    let extension = descendant(root, WCS_NAMESPACE, "Extension");
+    let crs_namespace = "http://www.opengis.net/wcs_service-extension_crs/1.0";
+    let supported: Vec<String> = descendants(extension, crs_namespace, "crsSupported")
+        .into_iter()
+        .map(text)
+        .collect();
+    assert_eq!(
+        supported,
+        [
+            "http://www.opengis.net/def/crs/EPSG/0/4326",
+            "http://www.opengis.net/def/crs/EPSG/0/3857",
+        ]
+    );
 }

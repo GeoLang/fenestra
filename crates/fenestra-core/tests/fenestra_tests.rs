@@ -94,9 +94,20 @@ fn test_landing_page() {
 
 #[test]
 fn test_conformance_declaration() {
-    let conf = ConformanceDeclaration::ogc_api_features_core();
-    assert_eq!(conf.conforms_to.len(), 3);
-    assert!(conf.conforms_to[0].contains("ogcapi-features-1"));
+    let conf = ConformanceDeclaration::ogc_api_features();
+    let part_1 = "http://www.opengis.net/spec/ogcapi-features-1/1.0/conf";
+    let part_3 = "http://www.opengis.net/spec/ogcapi-features-3/1.0/conf";
+    assert_eq!(
+        conf.conforms_to,
+        [
+            format!("{part_1}/core"),
+            format!("{part_1}/geojson"),
+            format!("{part_1}/oas30"),
+            format!("{part_3}/queryables"),
+            format!("{part_3}/filter"),
+            format!("{part_3}/features-filter"),
+        ]
+    );
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

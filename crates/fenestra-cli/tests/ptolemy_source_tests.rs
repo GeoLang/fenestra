@@ -1,7 +1,7 @@
 use axum::body::{Body, to_bytes};
 use axum::extract::{Query, State};
-use axum::http::Request;
-use axum::routing::get;
+use axum::http::{Request, StatusCode};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use fenestra_cli::coverage::CoverageCatalog;
 use fenestra_cli::source::PtolemyFeatureSource;
@@ -17,6 +17,14 @@ const PARCELS: &str = "019b4a10-0000-7000-8000-000000000001";
 struct StubPtolemy {
     features: Arc<Vec<Value>>,
     item_queries: Arc<Mutex<Vec<HashMap<String, String>>>>,
+    filtered: Arc<Vec<Value>>,
+    filter_requests: Arc<Mutex<Vec<Value>>>,
+    schema: Value,
+}
+
+async fn stub_filter(State(stub): State<StubPtolemy>, Json(request): Json<Value>) -> Json<Value> {
+    stub.filter_requests.lock().unwrap().push(request);
+    Json(json!({"type": "FeatureCollection", "features": *stub.filtered}))
 }
 
 async fn stub_items(
@@ -42,6 +50,9 @@ impl StubPtolemy {
         Self {
             features: Arc::new(features),
             item_queries: Arc::default(),
+            filtered: Arc::default(),
+            filter_requests: Arc::default(),
+            schema: Value::Null,
         }
     }
 
@@ -63,15 +74,13 @@ impl StubPtolemy {
                 &format!("/api/v1/ogc/collections/{PARCELS}/items"),
                 get(stub_items),
             )
+            .route("/api/v1/branches/b2/features/filter", post(stub_filter))
+            .route(
+                &format!("/api/v1/datasets/{PARCELS}/schema"),
+                get(|State(stub): State<StubPtolemy>| async move { Json(stub.schema) }),
+            )
             .with_state(self.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, ptolemy).await.unwrap() });
-        build_router(AppState {
-            source: Arc::new(PtolemyFeatureSource::new(format!("http://{address}"))),
-            coverages: Arc::new(CoverageCatalog::new("nonexistent-coverage-dir")),
-            base_url: "http://localhost:8080".into(),
-        })
+        fenestra_over(ptolemy).await
     }
 
     fn requested_bbox(&self) -> Vec<f64> {
@@ -85,17 +94,36 @@ impl StubPtolemy {
     }
 }
 
-async fn fetch(app: &Router, uri: &str) -> Vec<u8> {
+async fn fenestra_over(ptolemy: Router) -> Router {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, ptolemy).await.unwrap() });
+    build_router(AppState {
+        source: Arc::new(PtolemyFeatureSource::new(format!("http://{address}"))),
+        coverages: Arc::new(CoverageCatalog::new("nonexistent-coverage-dir")),
+        base_url: "http://localhost:8080".into(),
+    })
+}
+
+async fn status_and_body(app: &Router, uri: &str) -> (StatusCode, Vec<u8>) {
     let response = app
         .clone()
         .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
         .await
         .unwrap();
-    assert!(response.status().is_success(), "{uri}");
-    to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap()
-        .to_vec()
+    let status = response.status();
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (status, body.to_vec())
+}
+
+async fn fetch(app: &Router, uri: &str) -> Vec<u8> {
+    let (status, body) = status_and_body(app, uri).await;
+    assert!(
+        status.is_success(),
+        "{uri} {}",
+        String::from_utf8_lossy(&body)
+    );
+    body
 }
 
 const FEATURE_COUNT: usize = 20_001;
@@ -287,4 +315,210 @@ async fn elevations_collections_and_empty_points_do_not_fail_the_layer() {
     ] {
         fetch(&app, uri).await;
     }
+}
+
+fn percent_encoded(text: &str) -> String {
+    text.bytes().map(|byte| format!("%{byte:02X}")).collect()
+}
+
+fn features_with_ids(ids: &[&str]) -> Vec<Value> {
+    ids.iter()
+        .map(|id| json!({"type": "Feature", "id": id, "geometry": null, "properties": {}}))
+        .collect()
+}
+
+fn ids(page: &[u8]) -> Vec<String> {
+    let page: Value = serde_json::from_slice(page).unwrap();
+    let features = page["features"].as_array().unwrap();
+    assert_eq!(page["numberMatched"], features.len());
+    features
+        .iter()
+        .map(|feature| feature["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_filter_in_either_encoding_is_evaluated_by_ptolemy() {
+    let rent = json!({"op": ">=", "args": [{"property": "rent"}, 5000]});
+    let text = percent_encoded("rent >= 5000");
+    let json_encoded = percent_encoded(&rent.to_string());
+    for filter in [
+        format!("filter={text}"),
+        format!("filter={text}&filter-lang=cql2-text"),
+        format!("filter={json_encoded}&filter-lang=cql2-json"),
+        format!("filter={text}&filter-crs=http://www.opengis.net/def/crs/OGC/1.3/CRS84"),
+    ] {
+        let mut stub = StubPtolemy::new(features_with_ids(&["1", "2", "3"]));
+        stub.filtered = Arc::new(features_with_ids(&["2", "3"]));
+        let app = stub.fenestra().await;
+        let page = fetch(&app, &format!("/ogc/collections/{PARCELS}/items?{filter}")).await;
+        assert_eq!(ids(&page), ["2", "3"], "{filter}");
+        assert_eq!(
+            *stub.filter_requests.lock().unwrap(),
+            [json!({"filter": rent, "limit": 10_000, "offset": 0})],
+            "{filter}"
+        );
+        assert!(stub.item_queries.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_bbox_and_a_filter_must_both_match() {
+    let stub = StubPtolemy::new(Vec::new());
+    let app = stub.fenestra().await;
+    fetch(
+        &app,
+        &format!("/ogc/collections/{PARCELS}/items?bbox=1,2,3,4&filter=a%3D1%20OR%20b%3D2"),
+    )
+    .await;
+    let requests = stub.filter_requests.lock().unwrap();
+    assert_eq!(
+        requests[0]["filter"],
+        json!({"op": "and", "args": [
+            {"op": "s_intersects", "args": [{"property": "geometry"}, {
+                "type": "Polygon",
+                "coordinates": [[[1.0, 2.0], [3.0, 2.0], [3.0, 4.0], [1.0, 4.0], [1.0, 2.0]]],
+            }]},
+            {"op": "or", "args": [
+                {"op": "=", "args": [{"property": "a"}, 1]},
+                {"op": "=", "args": [{"property": "b"}, 2]},
+            ]},
+        ]})
+    );
+}
+
+#[tokio::test]
+async fn a_datetime_is_matched_by_ptolemy_and_joined_with_a_filter() {
+    let mut stub = StubPtolemy::new(features_with_ids(&["1", "2"]));
+    stub.filtered = Arc::new(features_with_ids(&["2", "3"]));
+    let app = stub.fenestra().await;
+    let items = format!("/ogc/collections/{PARCELS}/items?bbox=1,2,3,4");
+    let interval = "2026-01-01T00:00:00+02:00/..";
+    let datetime = percent_encoded(interval);
+
+    let page = fetch(&app, &format!("{items}&datetime={datetime}")).await;
+    assert_eq!(ids(&page), ["1", "2"]);
+    let page = fetch(&app, &format!("{items}&datetime={datetime}&filter=a%3D1")).await;
+    assert_eq!(ids(&page), ["2"]);
+
+    let queries = stub.item_queries.lock().unwrap();
+    assert_eq!(queries.len(), 2);
+    for query in queries.iter() {
+        assert_eq!(query["datetime"], interval);
+        assert_eq!(query["bbox"], "1,2,3,4");
+    }
+}
+
+#[tokio::test]
+async fn a_filter_that_cannot_be_evaluated_never_reaches_ptolemy() {
+    let bad_json = percent_encoded(r#"{"op": "t_after", "args": [{"property": "a"}, "b"]}"#);
+    for query in [
+        "filter=".to_string(),
+        "filter=a".to_string(),
+        format!("filter={}", percent_encoded("CASEI(a) = 'b'")),
+        format!("filter={}", percent_encoded("geometry IS NULL")),
+        "filter=a%3D1&filter-lang=cql2-json".to_string(),
+        format!("filter={bad_json}&filter-lang=cql2-json"),
+        format!("filter={bad_json}"),
+        "filter=a%3D1&filter-lang=ecql".to_string(),
+        "filter-lang=".to_string(),
+        "filter=a%3D1&filter-crs=http://www.opengis.net/def/crs/EPSG/0/3857".to_string(),
+    ] {
+        let stub = StubPtolemy::new(features_with_ids(&["1"]));
+        let app = stub.fenestra().await;
+        let uri = format!("/ogc/collections/{PARCELS}/items?{query}");
+        let (status, _) = status_and_body(&app, &uri).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+        assert!(stub.filter_requests.lock().unwrap().is_empty(), "{query}");
+        assert!(stub.item_queries.lock().unwrap().is_empty(), "{query}");
+    }
+}
+
+#[tokio::test]
+async fn a_query_ptolemy_refuses_is_the_mistake_of_the_client() {
+    let branches = || async { Json(json!([{"id": "b2", "name": "main"}])) };
+    let refusal = || async {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid datetime: soon"})),
+        )
+    };
+    let ptolemy = Router::new()
+        .route("/api/v1/datasets/{id}/branches", get(branches))
+        .route("/api/v1/ogc/collections/{id}/items", get(refusal));
+    let app = fenestra_over(ptolemy).await;
+    let uri = format!("/ogc/collections/{PARCELS}/items?datetime=soon");
+    let (status, body) = status_and_body(&app, &uri).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body, b"invalid datetime: soon");
+}
+
+#[tokio::test]
+async fn paging_links_keep_the_filter() {
+    let mut stub = StubPtolemy::new(Vec::new());
+    stub.filtered = Arc::new(features_with_ids(&["1", "2"]));
+    let app = stub.fenestra().await;
+    let filter = percent_encoded("name = 'a&b'");
+    let mut uri = format!("/ogc/collections/{PARCELS}/items?limit=1&filter={filter}");
+    for expected in ["1", "2"] {
+        let page: Value = serde_json::from_slice(&fetch(&app, &uri).await).unwrap();
+        assert_eq!(page["features"][0]["id"], expected);
+        let next = page["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|link| link["rel"] == "next");
+        if let Some(next) = next {
+            uri = next["href"].as_str().unwrap()["http://localhost:8080".len()..].to_string();
+        }
+    }
+    let requests = stub.filter_requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests.iter() {
+        assert_eq!(request["filter"]["args"][1], "a&b");
+    }
+}
+
+#[tokio::test]
+async fn queryables_are_the_schema_of_the_dataset_or_of_its_first_feature() {
+    let feature = json!({
+        "type": "Feature", "id": "1", "geometry": null,
+        "properties": {"rent": 5.5, "name": "a", "tags": ["x"], "unknown": null},
+    });
+    let mut stub = StubPtolemy::new(vec![feature]);
+    let uri = format!("/ogc/collections/{PARCELS}/queryables");
+    let sampled: Value =
+        serde_json::from_slice(&fetch(&stub.fenestra().await, &uri).await).unwrap();
+    let geometry = json!({"format": "geometry-any", "x-ogc-role": "primary-geometry"});
+    assert_eq!(
+        sampled,
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": format!("http://localhost:8080{uri}"),
+            "type": "object",
+            "title": "parcels",
+            "properties": {
+                "rent": {"type": "number"},
+                "name": {"type": "string"},
+                "geometry": geometry,
+            },
+            "additionalProperties": true,
+        })
+    );
+
+    stub.schema = json!({"dataset_id": PARCELS, "geometry_rules": {}, "fields": [
+        {"name": "rent", "field_type": "float", "required": true, "alias": "Rent per month"},
+        {"name": "signed", "field_type": "date", "required": false},
+        {"name": "tags", "field_type": "array", "required": false},
+    ]});
+    let declared: Value =
+        serde_json::from_slice(&fetch(&stub.fenestra().await, &uri).await).unwrap();
+    assert_eq!(
+        declared["properties"],
+        json!({
+            "rent": {"type": "number", "title": "Rent per month"},
+            "signed": {"type": "string", "format": "date-time"},
+            "geometry": geometry,
+        })
+    );
 }

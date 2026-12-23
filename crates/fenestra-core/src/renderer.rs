@@ -13,7 +13,10 @@ use crate::sld::{ComparisonOp, Filter, Rule, Stroke, Style, Symbolizer, TextSymb
 use crate::wms::WmsGetMapRequest;
 use std::sync::OnceLock;
 
+mod pointer;
 mod symbols;
+
+pub use pointer::{feature_indices_at_pixel, pointer_tolerance_pixels};
 
 /// Bundled Caladea (Apache-2.0) so GetMap labels do not need a system font.
 const LABEL_FONT: &[u8] = include_bytes!("../fonts/Caladea-Regular.ttf");

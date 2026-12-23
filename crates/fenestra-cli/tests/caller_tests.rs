@@ -2,7 +2,7 @@ use axum::body::{Body, to_bytes};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -75,9 +75,11 @@ async fn dataset_content(
 
 impl StubPtolemy {
     fn router(&self) -> Router {
-        let branches = |stub, path, headers| {
-            dataset_content(stub, path, headers, json!([{"id": "b1", "name": "main"}]))
+        let branches = |stub, Path(dataset): Path<String>, headers| {
+            let main = json!([{"id": dataset, "name": "main"}]);
+            dataset_content(stub, Path(dataset), headers, main)
         };
+        let schema = |stub, path, headers| dataset_content(stub, path, headers, Value::Null);
         let items = |stub, Path(dataset): Path<String>, headers| {
             let feature = json!({
                 "type": "Feature", "id": format!("feature of {dataset}"), "properties": {"rent": 5200},
@@ -89,7 +91,9 @@ impl StubPtolemy {
             .route("/api/v1/projects", get(projects))
             .route("/api/v1/datasets", get(datasets))
             .route("/api/v1/datasets/{id}/branches", get(branches))
+            .route("/api/v1/datasets/{id}/schema", get(schema))
             .route("/api/v1/ogc/collections/{id}/items", get(items))
+            .route("/api/v1/branches/{id}/features/filter", post(items))
             .with_state(self.clone())
     }
 
@@ -157,15 +161,29 @@ const LISTINGS: [&str; 5] = [
     "/ogc/collections",
 ];
 
-fn data_requests(layer: &str) -> [String; 8] {
+fn feature_info_request(layer: &str, format: &str) -> String {
+    // the site at 7.42, 43.73 is in the centre of the map
+    format!(
+        "/wms?request=GetFeatureInfo&version=1.3.0&layers={layer}&query_layers={layer}\
+         &crs=EPSG:4326&bbox=43.72,7.41,43.74,7.43&width=101&height=101&i=50&j=50\
+         &info_format={format}"
+    )
+}
+
+fn data_requests(layer: &str) -> [String; 13] {
     [
         format!("/wms?request=GetMap&layers={layer}&crs=EPSG:4326&bbox=7,43,8,44"),
+        feature_info_request(layer, "application/json"),
+        feature_info_request(layer, "text/plain"),
         format!("/wfs?request=GetFeature&typenames={layer}"),
         format!("/wfs?request=GetFeature&typenames={layer}&resulttype=hits"),
         format!("/wmts?request=GetTile&layer={layer}&tilematrix=0&tilerow=0&tilecol=0"),
         format!("/wmts/{layer}/WebMercatorQuad/0/0/0.png"),
         format!("/ogc/collections/{layer}"),
+        format!("/ogc/collections/{layer}/queryables"),
         format!("/ogc/collections/{layer}/items"),
+        format!("/ogc/collections/{layer}/items?filter=rent%3E5000"),
+        format!("/ogc/collections/{layer}/items?filter=rent%3E5000&datetime=2026-01-01T00:00:00Z"),
         format!("/ogc/collections/{layer}/tiles/WebMercatorQuad/0/0/0"),
     ]
 }
@@ -213,6 +231,28 @@ async fn a_private_dataset_is_served_to_its_reader_only() {
                 missing_answer.text(),
                 "{private}"
             );
+        }
+    }
+}
+
+#[tokio::test]
+async fn feature_info_gives_the_attributes_of_a_private_dataset_to_its_reader_only() {
+    let app = StubPtolemy::default().fenestra().await;
+    let reader = format!("Bearer {READER_KEY}");
+    let other = format!("Bearer {OTHER_KEY}");
+    for format in ["application/json", "text/plain"] {
+        let request = feature_info_request(PRIVATE_SITES, format);
+        let answer = fetch(&app, &request, &[("authorization", &reader)]).await;
+        assert!(answer.text().contains("5200"), "{}", answer.text());
+
+        let with_public = feature_info_request(&format!("{ROADS},{PRIVATE_SITES}"), format);
+        for headers in [&[][..], &[("authorization", other.as_str())][..]] {
+            for request in [&request, &with_public] {
+                let answer = fetch(&app, request, headers).await;
+                assert_eq!(answer.status, StatusCode::NOT_FOUND, "{request}");
+                assert!(answer.text().contains("LayerNotDefined"), "{request}");
+                assert!(!answer.text().contains("5200"), "{request}");
+            }
         }
     }
 }

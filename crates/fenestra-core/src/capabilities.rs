@@ -3,6 +3,7 @@ use crate::crs::{EPSG_3857, EPSG_4326, EPSG_4326_URN, bbox_to_web_mercator};
 use crate::wfs::{
     DESCRIBE_FEATURE_TYPE_FORMAT, GEOJSON_OUTPUT_FORMAT, WFS_NAMESPACE, WFS_SCHEMA_LOCATION,
 };
+use crate::wms::FEATURE_INFO_FORMATS;
 use crate::xml::{OWS_1_1_NAMESPACE, XLINK_NAMESPACE, XSI_NAMESPACE, escape};
 
 const WMS_NAMESPACE: &str = "http://www.opengis.net/wms";
@@ -82,7 +83,10 @@ pub fn wms_capabilities_xml(config: &ServiceConfig, base_url: &str) -> String {
     ));
     xml.push_str("  </Service>\n");
     xml.push_str("  <Capability>\n");
-    // no GetFeatureInfo: the server renders tiles but cannot query them
+    let feature_info_formats: String = FEATURE_INFO_FORMATS
+        .iter()
+        .map(|format| format!("        <Format>{format}</Format>\n"))
+        .collect();
     xml.push_str(&format!(
         r#"    <Request>
       <GetCapabilities>
@@ -105,6 +109,15 @@ pub fn wms_capabilities_xml(config: &ServiceConfig, base_url: &str) -> String {
           </HTTP>
         </DCPType>
       </GetMap>
+      <GetFeatureInfo>
+{feature_info_formats}        <DCPType>
+          <HTTP>
+            <Get>
+              <OnlineResource xlink:type="simple" xlink:href="{href}"/>
+            </Get>
+          </HTTP>
+        </DCPType>
+      </GetFeatureInfo>
     </Request>
     <Exception>
       <Format>XML</Format>
@@ -127,7 +140,7 @@ pub fn wms_capabilities_xml(config: &ServiceConfig, base_url: &str) -> String {
 fn wms_layer_xml(layer: &LayerConfig) -> String {
     let [min_x, min_y, max_x, max_y] = layer.bbox;
     let mut xml = String::new();
-    xml.push_str("      <Layer queryable=\"0\">\n");
+    xml.push_str("      <Layer queryable=\"1\">\n");
     xml.push_str(&format!("        <Name>{}</Name>\n", escape(&layer.name)));
     xml.push_str(&format!(
         "        <Title>{}</Title>\n",

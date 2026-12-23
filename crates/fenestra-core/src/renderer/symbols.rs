@@ -35,10 +35,16 @@ impl MapTransform {
         }
     }
 
+    pub(super) fn pixel_position(&self, x: f64, y: f64) -> (f64, f64) {
+        (
+            (x - self.offset_x) * self.scale_x,
+            (self.offset_y - y) * self.scale_y,
+        )
+    }
+
     pub(super) fn world_to_pixel(&self, x: f64, y: f64) -> (f32, f32) {
-        let px = ((x - self.offset_x) * self.scale_x) as f32;
-        let py = ((self.offset_y - y) * self.scale_y) as f32;
-        (px, py)
+        let (px, py) = self.pixel_position(x, y);
+        (px as f32, py as f32)
     }
 }
 

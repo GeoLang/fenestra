@@ -374,7 +374,7 @@ fn parse_point_symbolizer(symbolizer: &Element) -> Result<PointSymbolizer, Error
     let graphic = match symbolizer.child("Graphic") {
         Some(graphic) => Graphic {
             mark: graphic.child("Mark").map(parse_mark).transpose()?,
-            size: child_number(graphic, "Size")?,
+            size: within_size_limit("Size", child_number(graphic, "Size")?)?,
             rotation: child_number(graphic, "Rotation")?,
         },
         None => Graphic {
@@ -440,7 +440,7 @@ fn parse_text_symbolizer(symbolizer: &Element) -> Result<TextSymbolizer, Error> 
     let (font_family, font_size) = match symbolizer.child("Font") {
         Some(font) => (
             parameter_text(font, "font-family")?,
-            parameter_number(font, "font-size")?,
+            within_size_limit("font-size", parameter_number(font, "font-size")?)?,
         ),
         None => (None, None),
     };
@@ -457,7 +457,7 @@ fn parse_fill(symbolizer: &Element) -> Result<Option<Fill>, Error> {
         return Ok(None);
     };
     Ok(Some(Fill {
-        color: parameter_text(fill, "fill")?,
+        color: parameter_color(fill, "fill")?,
         opacity: parameter_number(fill, "fill-opacity")?,
     }))
 }
@@ -476,8 +476,8 @@ fn parse_stroke(symbolizer: &Element) -> Result<Option<Stroke>, Error> {
         })
         .transpose()?;
     Ok(Some(Stroke {
-        color: parameter_text(stroke, "stroke")?,
-        width: parameter_number(stroke, "stroke-width")?,
+        color: parameter_color(stroke, "stroke")?,
+        width: within_size_limit("stroke-width", parameter_number(stroke, "stroke-width")?)?,
         opacity: parameter_number(stroke, "stroke-opacity")?,
         dash_array,
         dash_offset: parameter_number(stroke, "stroke-dashoffset")?,
@@ -510,6 +510,19 @@ fn parse_number(name: &str, text: &str) -> Result<f64, Error> {
         })
 }
 
+const MAX_SIZE_PIXELS: f64 = 500.0;
+
+fn within_size_limit(name: &str, size: Option<f64>) -> Result<Option<f64>, Error> {
+    if let Some(size) = size
+        && size > MAX_SIZE_PIXELS
+    {
+        return Err(Error::InvalidRequest(format!(
+            "{name} in the SLD must be at most {MAX_SIZE_PIXELS} pixels, got {size}"
+        )));
+    }
+    Ok(size)
+}
+
 fn child_number(parent: &Element, name: &str) -> Result<Option<f64>, Error> {
     parent
         .child(name)
@@ -522,6 +535,18 @@ fn parameter_text(parent: &Element, name: &str) -> Result<Option<String>, Error>
         .parameter(name)
         .map(|parameter| literal_text(parameter, name))
         .transpose()
+}
+
+fn parameter_color(parent: &Element, name: &str) -> Result<Option<String>, Error> {
+    let color = parameter_text(parent, name)?;
+    if let Some(color) = &color
+        && !color.is_ascii()
+    {
+        return Err(Error::InvalidRequest(format!(
+            "{name} in the SLD must be a color written as #RRGGBB, got {color}"
+        )));
+    }
+    Ok(color)
 }
 
 fn parameter_number(parent: &Element, name: &str) -> Result<Option<f64>, Error> {
@@ -966,6 +991,50 @@ mod tests {
                 ),
                 "{rule}"
             );
+        }
+    }
+
+    #[test]
+    fn a_size_over_the_limit_is_an_error() {
+        let rules: [fn(&str) -> String; 5] = [
+            |size| {
+                format!(
+                    "<TextSymbolizer><Font><CssParameter name=\"font-size\">{size}</CssParameter>\
+                     </Font></TextSymbolizer>"
+                )
+            },
+            |size| {
+                format!("<PointSymbolizer><Graphic><Size>{size}</Size></Graphic></PointSymbolizer>")
+            },
+            |size| {
+                format!(
+                    "<PointSymbolizer><Graphic><Mark><Stroke><CssParameter name=\"stroke-width\">\
+                     {size}</CssParameter></Stroke></Mark></Graphic></PointSymbolizer>"
+                )
+            },
+            |size| {
+                format!(
+                    "<LineSymbolizer><Stroke><CssParameter name=\"stroke-width\">{size}\
+                     </CssParameter></Stroke></LineSymbolizer>"
+                )
+            },
+            |size| {
+                format!(
+                    "<PolygonSymbolizer><Stroke><CssParameter name=\"stroke-width\">{size}\
+                     </CssParameter></Stroke></PolygonSymbolizer>"
+                )
+            },
+        ];
+        for rule in rules {
+            let parsed = |size| first_style(&format!("<Rule>{}</Rule>", rule(size)));
+            assert!(parsed("500").is_ok(), "{}", rule("500"));
+            for size in ["500.5", "60000", "1e300"] {
+                assert!(
+                    matches!(parsed(size), Err(Error::InvalidRequest(_))),
+                    "{}",
+                    rule(size)
+                );
+            }
         }
     }
 }

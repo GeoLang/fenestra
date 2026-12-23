@@ -4,8 +4,25 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- 2026-12-23: WMS GetFeatureInfo for 1.3.0 and 1.1.1, as GeoJSON or text.
+- 2026-12-23: `datetime`, `filter`, `filter-lang` and `filter-crs` on OGC API items,
+  and `/ogc/collections/{id}/queryables`. Ptolemy evaluates the filters.
+- 2026-12-23: the WCS scaling and CRS extensions, resampled by nearest neighbour.
+
+### Fixed
+
+- 2026-12-23: an SLD color with a non-ASCII character gets 400. It crashed the request.
+
+### Security
+
+- 2026-12-23: an SLD `font-size`, `stroke-width` or point `Size` over 500 pixels gets 400.
+
 ### Changed
 
+- 2026-12-23: WCS answers carry the nodata value of the file. A coverage whose CRS has
+  no EPSG code answers 500, where it had a wrong code.
 - 2026-12-23: layers and collections are identified by Ptolemy dataset id, with the
   dataset name as their title. Two datasets with one name are both served. Requests
   by dataset name no longer work.

@@ -2,9 +2,11 @@
 
 pub mod caller;
 pub mod coverage;
+mod coverage_crs;
 pub mod handlers;
 pub mod metrics;
 pub mod openapi;
+mod ptolemy_filter;
 pub mod render;
 pub mod source;
 
@@ -63,6 +65,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/ogc/collections", get(handlers::collections))
         .route("/ogc/collections/{id}", get(handlers::collection))
         .route("/ogc/collections/{id}/items", get(handlers::items))
+        .route(
+            "/ogc/collections/{id}/queryables",
+            get(handlers::queryables),
+        )
         .route(
             "/ogc/collections/{id}/items/{featureId}",
             get(handlers::item),

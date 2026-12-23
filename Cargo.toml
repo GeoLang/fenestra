@@ -16,6 +16,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 fenestra-core = { path = "crates/fenestra-core" }
-terrano-core = { git = "https://github.com/GeoLang/terrano.git", tag = "v0.2.0" }
+terrano-core = { git = "https://github.com/GeoLang/terrano.git", branch = "master" }
 platform-auth = { git = "https://github.com/GeoLang/platform-crates.git", branch = "master" }
 jung-mvt = { git = "https://github.com/GeoLang/jung.git", branch = "master" }

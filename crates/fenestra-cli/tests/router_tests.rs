@@ -257,6 +257,172 @@ async fn wms_getmap_refuses_an_image_outside_the_size_limits() {
     }
 }
 
+async fn feature_info(parameters: &str) -> (StatusCode, String) {
+    let (status, body) = get(&format!(
+        "/wms?request=GetFeatureInfo&layers=monaco_pois&query_layers=monaco_pois\
+         &width=256&height=256&{parameters}"
+    ))
+    .await;
+    (status, String::from_utf8(body).unwrap())
+}
+
+fn feature_names(answer: &str) -> Vec<String> {
+    let collection: serde_json::Value = serde_json::from_str(answer).unwrap();
+    assert_eq!(collection["type"], "FeatureCollection");
+    collection["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|feature| feature["properties"]["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn wms_getfeatureinfo_finds_the_feature_getmap_draws_at_the_pixel() {
+    let latitude_first = "bbox=43.72,7.40,43.75,7.44";
+    let longitude_first = "bbox=7.40,43.72,7.44,43.75";
+    // the casino is drawn at 177, 92 in every one of these maps but the mercator one
+    for (map, column, row) in [
+        (
+            format!("version=1.3.0&crs=EPSG:4326&{latitude_first}"),
+            177,
+            92,
+        ),
+        (
+            format!("version=1.3.0&crs=CRS:84&{longitude_first}"),
+            177,
+            92,
+        ),
+        (
+            format!("version=1.1.1&srs=EPSG:4326&{longitude_first}"),
+            177,
+            92,
+        ),
+        (
+            "version=1.3.0&crs=EPSG:3857&bbox=826000,5422000,828000,5426000".to_string(),
+            109,
+            53,
+        ),
+    ] {
+        let (_, image) = get(&format!(
+            "/wms?request=GetMap&layers=monaco_pois&{map}&width=256&height=256"
+        ))
+        .await;
+        assert!(is_drawn(&image, 256, column, row), "{map}");
+        let [column_name, row_name] = if map.contains("1.3.0") {
+            ["i", "j"]
+        } else {
+            ["x", "y"]
+        };
+        let (status, answer) = feature_info(&format!(
+            "{map}&{column_name}={column}&{row_name}={row}&info_format=application/json"
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{map} {answer}");
+        assert_eq!(feature_names(&answer), ["Casino de Monte-Carlo"], "{map}");
+        let (_, answer) =
+            feature_info(&format!("{map}&{column_name}={row}&{row_name}={column}")).await;
+        assert!(feature_names(&answer).is_empty(), "{map}");
+    }
+}
+
+#[tokio::test]
+async fn wms_getfeatureinfo_answers_in_longitude_latitude_with_the_layer_name() {
+    let map = "version=1.3.0&crs=EPSG:4326&bbox=43.72,7.40,43.75,7.44&i=177&j=92";
+    let (_, answer) = feature_info(map).await;
+    let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(
+        answer["features"],
+        serde_json::json!([{
+            "type": "Feature",
+            "id": "1",
+            "layer": "monaco_pois",
+            "geometry": {"type": "Point", "coordinates": [7.4278, 43.7392]},
+            "properties": {"name": "Casino de Monte-Carlo"},
+        }])
+    );
+
+    let (status, answer) = feature_info(&format!("{map}&info_format=text/plain")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        answer,
+        "layer: monaco_pois\nfeature: 1\n  name = Casino de Monte-Carlo\n"
+    );
+}
+
+#[tokio::test]
+async fn wms_getfeatureinfo_returns_as_many_features_as_feature_count() {
+    // the three places are within a pixel of each other on a map of the world
+    let world = "version=1.1.1&srs=EPSG:4326&bbox=-180,-90,180,90&x=133&y=65";
+    for (count, expected) in [
+        ("", 1),
+        ("&feature_count=0", 1),
+        ("&feature_count=many", 1),
+        ("&feature_count=2", 2),
+        ("&feature_count=50", 3),
+        ("&feature_count=100000", 3),
+    ] {
+        let (status, answer) = feature_info(&format!("{world}{count}")).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(feature_names(&answer).len(), expected, "{count}");
+    }
+}
+
+#[tokio::test]
+async fn wms_getfeatureinfo_caps_the_features_of_a_layer() {
+    let mut source = MemSource::monaco();
+    let place = source.features["monaco_pois"][0].clone();
+    source
+        .features
+        .insert("monaco_pois".to_string(), vec![place; 101]);
+    let (_, body) = get_from(
+        app_with(Arc::new(source)),
+        "/wms?request=GetFeatureInfo&version=1.1.1&srs=EPSG:4326&query_layers=monaco_pois\
+         &bbox=-180,-90,180,90&width=256&height=256&x=133&y=65&feature_count=101",
+    )
+    .await;
+    let answer = String::from_utf8(body).unwrap();
+    assert_eq!(feature_names(&answer).len(), 100);
+}
+
+#[tokio::test]
+async fn wms_getfeatureinfo_reports_a_bad_request_as_a_service_exception() {
+    let map = "&bbox=0,0,1,1";
+    let cases = [
+        (format!("crs=CRS:84{map}&i=256&j=0"), Some("InvalidPoint")),
+        (format!("crs=CRS:84{map}&i=0&j=-1"), Some("InvalidPoint")),
+        (format!("crs=CRS:84{map}&i=0"), Some("InvalidPoint")),
+        (format!("crs=EPSG:32632{map}&i=0&j=0"), Some("InvalidCRS")),
+        (
+            format!("crs=CRS:84{map}&i=0&j=0&info_format=text/html"),
+            Some("InvalidFormat"),
+        ),
+        ("crs=CRS:84&bbox=0,0,0,1&i=0&j=0".to_string(), None),
+        ("crs=CRS:84&bbox=1,1,0,0&i=0&j=0".to_string(), None),
+    ];
+    for (parameters, code) in cases {
+        let (status, answer) = feature_info(&format!("version=1.3.0&{parameters}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{parameters}");
+        let document = roxmltree::Document::parse(&answer).unwrap();
+        let report = document.root_element();
+        assert_eq!(
+            report.tag_name().namespace(),
+            Some("http://www.opengis.net/ogc")
+        );
+        let exception = report.first_element_child().unwrap();
+        assert_eq!(exception.tag_name().name(), "ServiceException");
+        assert_eq!(exception.attribute("code"), code, "{parameters}");
+    }
+
+    let (status, body) = get("/wms?request=GetFeatureInfo&version=1.1.1&srs=EPSG:4326\
+         &query_layers=monaco_pois,absent&bbox=0,0,1,1&width=9&height=9&x=1&y=1")
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let answer = String::from_utf8(body).unwrap();
+    assert!(answer.contains(r#"version="1.1.1""#), "{answer}");
+    assert!(answer.contains(r#"code="LayerNotDefined""#), "{answer}");
+}
+
 fn percent_encoded(text: &str) -> String {
     text.bytes().map(|byte| format!("%{byte:02X}")).collect()
 }
@@ -277,6 +443,9 @@ async fn wms_getmap_refuses_a_style_it_cannot_read() {
         "<StyledLayerDescriptor><NamedLayer><UserStyle><Rule><PointSymbolizer><Graphic>\
          <Size>big</Size></Graphic></PointSymbolizer></Rule></UserStyle></NamedLayer>\
          </StyledLayerDescriptor>",
+        "<StyledLayerDescriptor><NamedLayer><UserStyle><Rule><TextSymbolizer><Font>\
+         <CssParameter name=\"font-size\">501</CssParameter></Font></TextSymbolizer></Rule>\
+         </UserStyle></NamedLayer></StyledLayerDescriptor>",
         "<StyledLayerDescriptor><NamedLayer><UserStyle><Rule><PointSymbolizer><Graphic>\
          <Mark><WellKnownName>hexagon</WellKnownName></Mark></Graphic></PointSymbolizer></Rule>\
          </UserStyle></NamedLayer></StyledLayerDescriptor>",
@@ -287,6 +456,29 @@ async fn wms_getmap_refuses_a_style_it_cannot_read() {
         ))
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{sld}");
+        assert_ows_exception(body, "InvalidParameterValue");
+    }
+}
+
+#[tokio::test]
+async fn wms_refuses_a_color_with_characters_outside_ascii() {
+    let mark = |parameter: &str| {
+        percent_encoded(&format!(
+            "<StyledLayerDescriptor><NamedLayer><UserStyle><Rule><PointSymbolizer><Graphic><Mark>\
+             {parameter}</Mark></Graphic></PointSymbolizer></Rule></UserStyle></NamedLayer>\
+             </StyledLayerDescriptor>"
+        ))
+    };
+    for sld in [
+        mark("<Fill><CssParameter name=\"fill\">#a€€</CssParameter></Fill>"),
+        mark("<Stroke><CssParameter name=\"stroke\">#a€€</CssParameter></Stroke>"),
+    ] {
+        let (status, body) = get(&format!(
+            "/wms?request=GetMap&layers=monaco_pois&crs=EPSG:4326&bbox=7.40,43.72,7.44,43.75\
+             &sld_body={sld}"
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_ows_exception(body, "InvalidParameterValue");
     }
 }
@@ -638,7 +830,7 @@ async fn ogc_items_links_page_forward_and_back() {
 }
 
 /// Every route `build_router` registers, as axum spells it.
-const REGISTERED_ROUTES: [&str; 18] = [
+const REGISTERED_ROUTES: [&str; 19] = [
     "/health",
     "/healthz",
     "/readyz",
@@ -653,6 +845,7 @@ const REGISTERED_ROUTES: [&str; 18] = [
     "/ogc/conformance",
     "/ogc/collections",
     "/ogc/collections/{id}",
+    "/ogc/collections/{id}/queryables",
     "/ogc/collections/{id}/items",
     "/ogc/collections/{id}/items/{featureId}",
     "/ogc/collections/{id}/tiles/WebMercatorQuad/{tileMatrix}/{tileRow}/{tileCol}",
@@ -674,6 +867,19 @@ async fn ogc_api_describes_every_registered_route() {
     }
     assert_eq!(paths.len(), REGISTERED_ROUTES.len(), "described: {paths:?}");
     assert!(paths["/ogc/collections/{id}/items"]["get"]["responses"]["200"].is_object());
+    let items_parameters = paths["/ogc/collections/{id}/items"]["get"]["parameters"]
+        .as_array()
+        .unwrap();
+    let filter_lang = items_parameters
+        .iter()
+        .find(|parameter| parameter["name"] == "filter-lang")
+        .unwrap();
+    assert_eq!(
+        filter_lang["schema"],
+        serde_json::json!({
+            "type": "string", "enum": ["cql2-text", "cql2-json"], "default": "cql2-text",
+        })
+    );
     assert!(paths["/sld/symbology"]["post"]["requestBody"].is_object());
     for scheme in ["bearer", "basic"] {
         assert_eq!(
@@ -826,6 +1032,10 @@ async fn ogc_collection_links_to_itself_its_items_and_its_tiles() {
     assert_eq!(
         links["items"],
         "http://localhost:8080/ogc/collections/monaco_pois/items"
+    );
+    assert_eq!(
+        links["http://www.opengis.net/def/rel/ogc/1.0/queryables"],
+        "http://localhost:8080/ogc/collections/monaco_pois/queryables"
     );
     assert_eq!(
         links["tiles"],

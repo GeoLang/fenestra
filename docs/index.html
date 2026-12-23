@@ -34,7 +34,7 @@
         </div>
         <div class="stats">
 <div class="stat"><div class="num">5</div><div class="label">OGC services</div></div>
-<div class="stat"><div class="num">18</div><div class="label">Endpoints</div></div>
+<div class="stat"><div class="num">19</div><div class="label">Endpoints</div></div>
 </div>
     </div>
 </section>
@@ -50,7 +50,7 @@
 <li>Every layer carries EX_GeographicBoundingBox and a BoundingBox per CRS</li>
 <li>GetMap in EPSG:4326 or EPSG:3857, several layers per request</li>
 <li>PNG output only, STYLES ignored</li>
-<li>No GetFeatureInfo, layers are advertised as not queryable</li>
+<li>GetFeatureInfo as GeoJSON or text, 1.3.0 and 1.1.1</li>
 </ul>
 </div>
 <div class="card">
@@ -75,11 +75,11 @@
 <div class="card">
 <h3>WCS (Web Coverage Service)</h3>
 <ul>
-<li>2.0.1 core, KVP</li>
+<li>2.0.1 KVP, with the Scaling and CRS extensions</li>
 <li>GetCapabilities, DescribeCoverage</li>
-<li>GetCoverage with bbox subsetting in the native CRS</li>
+<li>GetCoverage with subsetting, scaling and reprojection, by nearest neighbour</li>
 <li>GeoTIFF files in COVERAGE_DIR, one coverage per file</li>
-<li>Single-band float64 only, no reprojection or scaling</li>
+<li>First band as float64, with the nodata value of the file</li>
 <li>GeoTIFF output via terrano</li>
 </ul>
 </div>
@@ -97,7 +97,7 @@
 <li>NamedLayer and Rules parsed</li>
 <li>Point, Line, Polygon and Text symbolizers drawn</li>
 <li>Filters and scale bounds applied when rendering</li>
-<li>Passed to GetMap as SLD_BODY, or as an SLD URL the server fetches</li>
+<li>Passed to GetMap and GetFeatureInfo as SLD_BODY</li>
 <li>Every symbolizer in a rule is kept, in document order</li>
 <li>POST /sld/symbology conversion</li>
 <li>Unsupported constructs reported, not approximated</li>
@@ -108,7 +108,8 @@
 <ul>
 <li>Landing page and conformance</li>
 <li>Collections, items and single features by id</li>
-<li>BBOX filtering and pagination</li>
+<li>bbox, datetime and CQL2 filtering in text or JSON, evaluated by Ptolemy, and pagination</li>
+<li>Queryables per collection</li>
 <li>OpenAPI 3.0 document at /ogc/api</li>
 <li>self, collection and the next/prev pages that exist, on every items page</li>
 </ul>

@@ -3,6 +3,7 @@
 //! The path keys are the axum route patterns, so a route added without an
 //! entry here shows up as a gap in `openapi_describes_every_registered_route`.
 
+use crate::handlers::{CRS84, FILTER_LANGUAGES};
 use jung_mvt::MVT_MEDIA_TYPE;
 use serde_json::{Value, json};
 
@@ -11,6 +12,7 @@ pub const OPENAPI_MEDIA_TYPE: &str = "application/vnd.oai.openapi+json;version=3
 
 const OPENAPI_VERSION: &str = "3.0.3";
 const JSON: &str = "application/json";
+const SCHEMA_JSON: &str = "application/schema+json";
 const GEOJSON: &str = "application/geo+json";
 const XML: &str = "application/xml";
 const PNG: &str = "image/png";
@@ -21,6 +23,7 @@ struct Parameter {
     name: &'static str,
     location: &'static str,
     schema_type: &'static str,
+    allowed_values_default_first: &'static [&'static str],
     description: &'static str,
 }
 
@@ -38,66 +41,105 @@ const COLLECTION_ID: Parameter = Parameter {
     name: "id",
     location: "path",
     schema_type: "string",
+    allowed_values_default_first: &[],
     description: "Ptolemy dataset id",
 };
 const FEATURE_ID: Parameter = Parameter {
     name: "featureId",
     location: "path",
     schema_type: "string",
+    allowed_values_default_first: &[],
     description: "Feature identifier within the collection",
 };
 const LIMIT: Parameter = Parameter {
     name: "limit",
     location: "query",
     schema_type: "integer",
+    allowed_values_default_first: &[],
     description: "Maximum features to return, 10 by default",
 };
 const OFFSET: Parameter = Parameter {
     name: "offset",
     location: "query",
     schema_type: "integer",
+    allowed_values_default_first: &[],
     description: "Features to skip before the page starts",
 };
 const BBOX: Parameter = Parameter {
     name: "bbox",
     location: "query",
     schema_type: "string",
+    allowed_values_default_first: &[],
     description: "minx,miny,maxx,maxy in CRS84, keeps features that intersect it",
+};
+const DATETIME: Parameter = Parameter {
+    name: "datetime",
+    location: "query",
+    schema_type: "string",
+    allowed_values_default_first: &[],
+    description: "RFC 3339 instant or start/end, .. for an open end, keeps features valid then",
+};
+const FILTER: Parameter = Parameter {
+    name: "filter",
+    location: "query",
+    schema_type: "string",
+    allowed_values_default_first: &[],
+    description: "CQL2 expression, keeps features for which it is true",
+};
+const FILTER_LANG: Parameter = Parameter {
+    name: "filter-lang",
+    location: "query",
+    schema_type: "string",
+    allowed_values_default_first: &FILTER_LANGUAGES,
+    description: "Encoding of the filter",
+};
+const FILTER_CRS: Parameter = Parameter {
+    name: "filter-crs",
+    location: "query",
+    schema_type: "string",
+    allowed_values_default_first: &[CRS84],
+    description: "CRS of the geometries in the filter",
 };
 const OGC_REQUEST: Parameter = Parameter {
     name: "request",
     location: "query",
     schema_type: "string",
+    allowed_values_default_first: &[],
     description: "OGC operation name, GetCapabilities by default",
 };
 const TILE_MATRIX: Parameter = Parameter {
     name: "tileMatrix",
     location: "path",
     schema_type: "integer",
+    allowed_values_default_first: &[],
     description: "Zoom level of the WebMercatorQuad tile matrix set",
 };
 const TILE_ROW: Parameter = Parameter {
     name: "tileRow",
     location: "path",
     schema_type: "integer",
+    allowed_values_default_first: &[],
     description: "Tile row, counted from the north edge",
 };
 const TILE_COLUMN: Parameter = Parameter {
     name: "tileCol",
     location: "path",
     schema_type: "integer",
+    allowed_values_default_first: &[],
     description: "Tile column, counted from the west edge",
 };
 const SLD_LAYER: Parameter = Parameter {
     name: "layer",
     location: "query",
     schema_type: "string",
+    allowed_values_default_first: &[],
     description: "NamedLayer to convert, the first one by default",
 };
 const SLD_STYLE: Parameter = Parameter {
     name: "style",
     location: "query",
     schema_type: "string",
+    allowed_values_default_first: &[],
     description: "UserStyle to convert, the first one by default",
 };
 const WMTS_REST_PARAMETERS: &[Parameter] = &[
@@ -105,30 +147,35 @@ const WMTS_REST_PARAMETERS: &[Parameter] = &[
         name: "layer",
         location: "path",
         schema_type: "string",
+        allowed_values_default_first: &[],
         description: "Ptolemy dataset id",
     },
     Parameter {
         name: "tms",
         location: "path",
         schema_type: "string",
+        allowed_values_default_first: &[],
         description: "Tile matrix set identifier, WebMercatorQuad",
     },
     Parameter {
         name: "matrix",
         location: "path",
         schema_type: "string",
+        allowed_values_default_first: &[],
         description: "Tile matrix (zoom level)",
     },
     Parameter {
         name: "row",
         location: "path",
         schema_type: "integer",
+        allowed_values_default_first: &[],
         description: "Tile row",
     },
     Parameter {
         name: "col",
         location: "path",
         schema_type: "string",
+        allowed_values_default_first: &[],
         description: "Tile column, with an optional .png suffix",
     },
 ];
@@ -173,10 +220,10 @@ const OPERATIONS: &[Operation] = &[
     Operation {
         path: "/wms",
         method: "get",
-        summary: "WMS 1.3.0 GetCapabilities and GetMap",
+        summary: "WMS 1.3.0 GetCapabilities, and GetMap and GetFeatureInfo in 1.3.0 and 1.1.1",
         parameters: &[OGC_REQUEST],
         request_body: None,
-        response: "Capabilities XML, or a rendered map for GetMap",
+        response: "Capabilities XML, a rendered map for GetMap, or JSON or text for GetFeatureInfo",
         response_media_type: PNG,
     },
     Operation {
@@ -261,10 +308,28 @@ const OPERATIONS: &[Operation] = &[
         response_media_type: JSON,
     },
     Operation {
+        path: "/ogc/collections/{id}/queryables",
+        method: "get",
+        summary: "Properties a filter on the collection can use",
+        parameters: &[COLLECTION_ID],
+        request_body: None,
+        response: "JSON Schema with one property per queryable",
+        response_media_type: SCHEMA_JSON,
+    },
+    Operation {
         path: "/ogc/collections/{id}/items",
         method: "get",
         summary: "Features of a collection",
-        parameters: &[COLLECTION_ID, LIMIT, OFFSET, BBOX],
+        parameters: &[
+            COLLECTION_ID,
+            LIMIT,
+            OFFSET,
+            BBOX,
+            DATETIME,
+            FILTER,
+            FILTER_LANG,
+            FILTER_CRS,
+        ],
         request_body: None,
         response: "A page of features with paging links",
         response_media_type: GEOJSON,
@@ -299,12 +364,17 @@ const OPERATIONS: &[Operation] = &[
 ];
 
 fn parameter_json(parameter: &Parameter) -> Value {
+    let mut schema = json!({"type": parameter.schema_type});
+    if let Some(default) = parameter.allowed_values_default_first.first() {
+        schema["enum"] = json!(parameter.allowed_values_default_first);
+        schema["default"] = json!(default);
+    }
     json!({
         "name": parameter.name,
         "in": parameter.location,
         "description": parameter.description,
         "required": parameter.location == "path",
-        "schema": {"type": parameter.schema_type},
+        "schema": schema,
     })
 }
 
