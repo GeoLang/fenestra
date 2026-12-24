@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-24
+
 ### Added
 
 - 2026-12-23: WMS GetFeatureInfo for 1.3.0 and 1.1.1, as GeoJSON or text.
