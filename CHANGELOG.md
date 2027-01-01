@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- 2026-12-31: `fenestra-sld-wasm`, the SLD to symbology conversion for the browser. ViewTopia reads SLD files with it.
+
+### Fixed
+
+- 2026-12-31: a `PropertyIsBetween` whose bound is `inf` or `NaN` is listed as not carried. It gave a class break without a number.
+
 ## [0.5.0] - 2026-12-24
 
 ### Added

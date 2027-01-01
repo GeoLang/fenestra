@@ -332,9 +332,10 @@ fn as_graduated(colored: &[ColoredRule], report: &mut Report) -> Option<Symbolog
         if *field.get_or_insert(property) != property {
             return None;
         }
-        let (Ok(lower), Ok(upper)) = (lower.parse::<f64>(), upper.parse::<f64>()) else {
+        let (lower, upper) = (lower.parse::<f64>().ok()?, upper.parse::<f64>().ok()?);
+        if !lower.is_finite() || !upper.is_finite() {
             return None;
-        };
+        }
         classes.push((lower, upper, entry.color.clone()));
     }
 
@@ -482,72 +483,9 @@ mod tests {
             .collect()
     }
 
-    const CATEGORIZED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<StyledLayerDescriptor version="1.0.0" xmlns:ogc="http://www.opengis.net/ogc">
-  <NamedLayer>
-    <Name>landuse</Name>
-    <UserStyle>
-      <Name>by-type</Name>
-      <Rule>
-        <Name>forest</Name>
-        <ogc:Filter>
-          <ogc:PropertyIsEqualTo>
-            <ogc:PropertyName>type</ogc:PropertyName>
-            <ogc:Literal>forest</ogc:Literal>
-          </ogc:PropertyIsEqualTo>
-        </ogc:Filter>
-        <PolygonSymbolizer>
-          <Fill><CssParameter name="fill">#1B7837</CssParameter></Fill>
-        </PolygonSymbolizer>
-      </Rule>
-      <Rule>
-        <Name>water</Name>
-        <ogc:Filter>
-          <ogc:PropertyIsEqualTo>
-            <ogc:PropertyName>type</ogc:PropertyName>
-            <ogc:Literal>water</ogc:Literal>
-          </ogc:PropertyIsEqualTo>
-        </ogc:Filter>
-        <PolygonSymbolizer>
-          <Fill><CssParameter name="fill">#2166AC</CssParameter></Fill>
-        </PolygonSymbolizer>
-      </Rule>
-    </UserStyle>
-  </NamedLayer>
-</StyledLayerDescriptor>"#;
+    const CATEGORIZED: &str = include_str!("../tests/fixtures/sld/categorized.sld");
 
-    const GRADUATED: &str = r#"<StyledLayerDescriptor version="1.0.0" xmlns:ogc="http://www.opengis.net/ogc">
-  <NamedLayer>
-    <Name>counties</Name>
-    <UserStyle>
-      <Name>population</Name>
-      <Rule>
-        <ogc:Filter>
-          <ogc:PropertyIsBetween>
-            <ogc:PropertyName>pop</ogc:PropertyName>
-            <ogc:LowerBoundary><ogc:Literal>1000</ogc:Literal></ogc:LowerBoundary>
-            <ogc:UpperBoundary><ogc:Literal>5000</ogc:Literal></ogc:UpperBoundary>
-          </ogc:PropertyIsBetween>
-        </ogc:Filter>
-        <PolygonSymbolizer>
-          <Fill><CssParameter name="fill">#EDF8B1</CssParameter></Fill>
-        </PolygonSymbolizer>
-      </Rule>
-      <Rule>
-        <ogc:Filter>
-          <ogc:PropertyIsBetween>
-            <ogc:PropertyName>pop</ogc:PropertyName>
-            <ogc:LowerBoundary><ogc:Literal>5000</ogc:Literal></ogc:LowerBoundary>
-            <ogc:UpperBoundary><ogc:Literal>20000</ogc:Literal></ogc:UpperBoundary>
-          </ogc:PropertyIsBetween>
-        </ogc:Filter>
-        <PolygonSymbolizer>
-          <Fill><CssParameter name="fill">#2C7FB8</CssParameter></Fill>
-        </PolygonSymbolizer>
-      </Rule>
-    </UserStyle>
-  </NamedLayer>
-</StyledLayerDescriptor>"#;
+    const GRADUATED: &str = include_str!("../tests/fixtures/sld/graduated.sld");
 
     #[test]
     fn equality_rules_on_one_field_become_categories() {
@@ -627,10 +565,7 @@ mod tests {
 
     #[test]
     fn ranges_with_a_gap_are_reported() {
-        let conversion = convert(&GRADUATED.replace(
-            "<ogc:LowerBoundary><ogc:Literal>5000</ogc:Literal></ogc:LowerBoundary>",
-            "<ogc:LowerBoundary><ogc:Literal>9000</ogc:Literal></ogc:LowerBoundary>",
-        ));
+        let conversion = convert(include_str!("../tests/fixtures/sld/graduated-with-gap.sld"));
         assert!(
             details(&conversion, "PropertyIsBetween")
                 .iter()
@@ -640,37 +575,15 @@ mod tests {
     }
 
     #[test]
+    fn a_range_without_finite_bounds_is_reported() {
+        let conversion = convert(&GRADUATED.replace("20000", "inf"));
+        assert_eq!(conversion.symbology, None);
+        assert_eq!(details(&conversion, "PropertyIsBetween").len(), 2);
+    }
+
+    #[test]
     fn mixed_comparisons_become_first_match_rules() {
-        let xml = r#"<StyledLayerDescriptor version="1.0.0" xmlns:ogc="http://www.opengis.net/ogc">
-  <NamedLayer>
-    <Name>roads</Name>
-    <UserStyle>
-      <Name>by-speed</Name>
-      <Rule>
-        <ogc:Filter>
-          <ogc:PropertyIsGreaterThan>
-            <ogc:PropertyName>speed</ogc:PropertyName>
-            <ogc:Literal>80</ogc:Literal>
-          </ogc:PropertyIsGreaterThan>
-        </ogc:Filter>
-        <LineSymbolizer>
-          <Stroke><CssParameter name="stroke">#D73027</CssParameter></Stroke>
-        </LineSymbolizer>
-      </Rule>
-      <Rule>
-        <ogc:Filter>
-          <ogc:PropertyIsEqualTo>
-            <ogc:PropertyName>surface</ogc:PropertyName>
-            <ogc:Literal>gravel</ogc:Literal>
-          </ogc:PropertyIsEqualTo>
-        </ogc:Filter>
-        <LineSymbolizer>
-          <Stroke><CssParameter name="stroke">#8C510A</CssParameter></Stroke>
-        </LineSymbolizer>
-      </Rule>
-    </UserStyle>
-  </NamedLayer>
-</StyledLayerDescriptor>"#;
+        let xml = include_str!("../tests/fixtures/sld/rules.sld");
 
         let conversion = convert(xml);
         assert_eq!(
@@ -706,19 +619,7 @@ mod tests {
 
     #[test]
     fn a_single_unfiltered_rule_has_no_symbology() {
-        let xml = r#"<StyledLayerDescriptor version="1.0.0">
-  <NamedLayer>
-    <Name>buildings</Name>
-    <UserStyle>
-      <Name>plain</Name>
-      <Rule>
-        <PolygonSymbolizer>
-          <Fill><CssParameter name="fill">#FF0000</CssParameter></Fill>
-        </PolygonSymbolizer>
-      </Rule>
-    </UserStyle>
-  </NamedLayer>
-</StyledLayerDescriptor>"#;
+        let xml = include_str!("../tests/fixtures/sld/single-colour.sld");
 
         let conversion = convert(xml);
         assert_eq!(conversion.symbology, None);
@@ -730,58 +631,7 @@ mod tests {
 
     #[test]
     fn nothing_the_shape_carries_is_reported() {
-        let xml = r#"<StyledLayerDescriptor version="1.0.0" xmlns:ogc="http://www.opengis.net/ogc">
-  <NamedLayer>
-    <Name>places</Name>
-    <UserStyle>
-      <Name>mixed</Name>
-      <Rule>
-        <Name>big-towns</Name>
-        <MinScaleDenominator>1000</MinScaleDenominator>
-        <MaxScaleDenominator>500000</MaxScaleDenominator>
-        <ogc:Filter>
-          <ogc:And>
-            <ogc:PropertyIsEqualTo>
-              <ogc:PropertyName>kind</ogc:PropertyName>
-              <ogc:Literal>town</ogc:Literal>
-            </ogc:PropertyIsEqualTo>
-            <ogc:PropertyIsGreaterThan>
-              <ogc:PropertyName>pop</ogc:PropertyName>
-              <ogc:Literal>1000</ogc:Literal>
-            </ogc:PropertyIsGreaterThan>
-          </ogc:And>
-        </ogc:Filter>
-        <PointSymbolizer>
-          <Graphic>
-            <Mark>
-              <WellKnownName>star</WellKnownName>
-              <Fill><CssParameter name="fill">#333333</CssParameter></Fill>
-              <Stroke>
-                <CssParameter name="stroke">#FFFFFF</CssParameter>
-                <CssParameter name="stroke-width">2</CssParameter>
-              </Stroke>
-            </Mark>
-            <Size>14</Size>
-          </Graphic>
-        </PointSymbolizer>
-        <TextSymbolizer>
-          <Label><ogc:PropertyName>name</ogc:PropertyName></Label>
-        </TextSymbolizer>
-      </Rule>
-      <Rule>
-        <Name>rest</Name>
-        <ElseFilter/>
-        <PointSymbolizer>
-          <Graphic>
-            <Mark>
-              <Fill><CssParameter name="fill">#BBBBBB</CssParameter></Fill>
-            </Mark>
-          </Graphic>
-        </PointSymbolizer>
-      </Rule>
-    </UserStyle>
-  </NamedLayer>
-</StyledLayerDescriptor>"#;
+        let xml = include_str!("../tests/fixtures/sld/not-carried.sld");
 
         let conversion = convert(xml);
         assert_eq!(
@@ -819,22 +669,8 @@ mod tests {
 
     #[test]
     fn a_named_layer_and_style_can_be_picked() {
-        let xml = CATEGORIZED.replace(
-            "</NamedLayer>",
-            r#"</NamedLayer>
-  <NamedLayer>
-    <Name>other</Name>
-    <UserStyle>
-      <Name>other-style</Name>
-      <Rule>
-        <PolygonSymbolizer>
-          <Fill><CssParameter name="fill">#000000</CssParameter></Fill>
-        </PolygonSymbolizer>
-      </Rule>
-    </UserStyle>
-  </NamedLayer>"#,
-        );
-        let sld = parse_sld(&xml).unwrap();
+        let xml = include_str!("../tests/fixtures/sld/two-layers.sld");
+        let sld = parse_sld(xml).unwrap();
 
         let conversion = sld_to_symbology(&sld, Some("other"), None).unwrap();
         assert_eq!(conversion.layer, "other");

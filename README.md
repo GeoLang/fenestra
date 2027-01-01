@@ -114,6 +114,7 @@ With the binary installed, use `fenestra serve` in place of `cargo run`.
 
 - `fenestra-core`: OGC protocol implementations (WMS, WFS, WMTS, WCS, OGC API, SLD), the renderer, and the GeoJSON to MVT feature conversion. Vector tiles are encoded by `jung-mvt` from [jung](https://github.com/GeoLang/jung)
 - `fenestra-cli`: the `fenestra` binary and HTTP server
+- `fenestra-sld-wasm`: the conversion of `POST /sld/symbology` for the browser. [ViewTopia](https://github.com/GeoLang/viewtopia) reads SLD files with it
 
 ## License
 
