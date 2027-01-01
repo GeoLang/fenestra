@@ -2,7 +2,7 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error("invalid request: {0}")]
+    #[error("{0}")]
     InvalidRequest(String),
 
     #[error("layer not found: {0}")]
